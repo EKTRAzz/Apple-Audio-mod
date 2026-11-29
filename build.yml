@@ -1,39 +1,38 @@
-name: Build HeSuVi iOS Dylib
+name: Build iOS Spatial Audio dylib
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [ main, master ]
   pull_request:
-    branches: [ "main", "master" ]
   workflow_dispatch:
+    inputs:
+      headroom_db:
+        description: 'Headroom in dB, for example -2.5f'
+        required: false
+        default: '-2.5f'
+      diagnostics:
+        description: 'Log audio API counters'
+        type: boolean
+        default: false
 
 jobs:
   build:
-    runs-on: macos-14
-
+    runs-on: macos-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Select Xcode
+      - uses: actions/checkout@v4
+      - name: Test PCM transitions and framework loading
+        run: make test test-images
+      - name: Build and sign both iOS libraries
+        env:
+          HEADROOM_DB: ${{ github.event.inputs.headroom_db || '-2.5f' }}
+          ENABLE_AUDIO_DIAGNOSTICS: ${{ github.event.inputs.diagnostics == 'true' && '1' || '0' }}
         run: |
-          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
-          xcrun --sdk iphoneos --show-sdk-path
-
-      - name: Compile HeSuVi.dylib
-        run: |
-          make clean
-          make
-
-      - name: Ad-hoc Code Sign (Pre-signing)
-        run: |
-          codesign -f -s - HeSuVi.dylib
-          file HeSuVi.dylib
-          otool -L HeSuVi.dylib
-
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
+          [[ "$HEADROOM_DB" =~ ^[-+]?[0-9]+([.][0-9]+)?f?$ ]] || exit 2
+          make all
+          file build/*.dylib
+          otool -L build/SpatialDSP_ApplePro2_Matrix.dylib
+      - uses: actions/upload-artifact@v4
         with:
-          name: HeSuVi.dylib
-          path: HeSuVi.dylib
-          retention-days: 30
+          name: SpatialDSP-ApplePro2-iOS-arm64
+          path: build/SpatialDSP_ApplePro2_*.dylib
+          if-no-files-found: error

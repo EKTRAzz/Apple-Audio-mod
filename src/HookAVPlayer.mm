@@ -1,338 +1,205 @@
+#include "AudioDiagnostics.h"
 #include "PipelineCoordinator.h"
 #include "RouteMonitor.h"
 #include "SpatialEngine.h"
 
 #import <AVFoundation/AVFoundation.h>
-#import <CoreMedia/CoreMedia.h>
-#import <Foundation/Foundation.h>
 #import <MediaToolbox/MediaToolbox.h>
 #import <objc/runtime.h>
-
-#include <memory>
+#include <limits>
 
 namespace spatial {
 namespace {
 
-struct AVPlayerTapCtx {
-    AudioStreamBasicDescription asbd{};
-    std::unique_ptr<SpatialStreamProcessor> dsp;
+char itemAttemptKey;
+
+struct TapContext {
+    dispatch_source_t fallback;
+    SpatialStreamProcessor dsp;
+    PcmFormat format{};
 };
 
-static const void *kSpatialObserverAssocKey = &kSpatialObserverAssocKey;
-static char kSpatialKvoContext = 0;
-thread_local bool tInSpatialSetAudioMix = false;
-
-void TapInit(MTAudioProcessingTapRef tap, void *clientInfo, void **tapStorageOut) {
-    (void)tap;
-    (void)clientInfo;
-    auto *ctx = new AVPlayerTapCtx();
-    ctx->dsp = std::make_unique<SpatialStreamProcessor>();
-    *tapStorageOut = ctx;
+void TapInit(MTAudioProcessingTapRef, void *client, void **out) {
+    *out = new TapContext{(__bridge dispatch_source_t)client, {}, {}};
     PipelineCoordinator::RegisterStream(AudioPipelineKind::AVPlayer);
 }
-
 void TapFinalize(MTAudioProcessingTapRef tap) {
-    auto *ctx = static_cast<AVPlayerTapCtx *>(MTAudioProcessingTapGetStorage(tap));
-    if (ctx) {
-        delete ctx;
-        PipelineCoordinator::UnregisterStream(AudioPipelineKind::AVPlayer);
-    }
+    delete static_cast<TapContext *>(MTAudioProcessingTapGetStorage(tap));
+    PipelineCoordinator::UnregisterStream(AudioPipelineKind::AVPlayer);
 }
-
-void TapPrepare(MTAudioProcessingTapRef tap, CMItemCount maxFrames, const AudioStreamBasicDescription *processingFormat) {
-    (void)maxFrames;
-    auto *ctx = static_cast<AVPlayerTapCtx *>(MTAudioProcessingTapGetStorage(tap));
-    if (ctx && processingFormat) {
-        ctx->asbd = *processingFormat;
-        ctx->dsp->Reset();
-    }
+void TapPrepare(MTAudioProcessingTapRef tap, CMItemCount, const AudioStreamBasicDescription *asbd) {
+    auto *ctx = static_cast<TapContext *>(MTAudioProcessingTapGetStorage(tap));
+    ctx->format = asbd ? PcmFormat::From(*asbd) : PcmFormat{};
+    ctx->dsp.Reset();
+    Trace(AudioEvent::TapPrepared);
 }
-
 void TapUnprepare(MTAudioProcessingTapRef tap) {
-    auto *ctx = static_cast<AVPlayerTapCtx *>(MTAudioProcessingTapGetStorage(tap));
-    if (ctx && ctx->dsp) {
-        ctx->dsp->Reset();
-    }
+    auto *ctx = static_cast<TapContext *>(MTAudioProcessingTapGetStorage(tap));
+    ctx->format = {};
+    ctx->dsp.Reset();
 }
-
-void TapProcess(MTAudioProcessingTapRef tap,
-                CMItemCount numberFrames,
-                MTAudioProcessingTapFlags flags,
-                AudioBufferList *bufferListInOut,
-                CMItemCount *numberFramesOut,
-                MTAudioProcessingTapFlags *flagsOut) {
-    (void)flags;
-    OSStatus status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, nullptr, numberFramesOut);
-    if (status != noErr || !bufferListInOut || !numberFramesOut || *numberFramesOut <= 0) {
+void TapProcess(MTAudioProcessingTapRef tap, CMItemCount requested, MTAudioProcessingTapFlags,
+                AudioBufferList *data, CMItemCount *actual, MTAudioProcessingTapFlags *flags) {
+    Trace(AudioEvent::TapProcess);
+    auto *ctx = static_cast<TapContext *>(MTAudioProcessingTapGetStorage(tap));
+    *actual = 0;
+    *flags = 0;
+    if (MTAudioProcessingTapGetSourceAudio(tap, requested, data, flags, nullptr, actual) != noErr) {
+        *actual = 0; *flags = 0;
+        Trace(AudioEvent::TapSourceError);
+        dispatch_source_merge_data(ctx->fallback, 1);
         return;
     }
-    auto *ctx = static_cast<AVPlayerTapCtx *>(MTAudioProcessingTapGetStorage(tap));
-    if (!ctx || !ctx->dsp) return;
-
-    const bool wantSpatial = RouteMonitor::ShouldProcessAudio() &&
-                             SpatialConfig::IsPipelineAllowed(static_cast<int>(AudioPipelineKind::AVPlayer));
-    if (!ctx->dsp->NeedsProcessing(wantSpatial)) {
-        return;
-    }
-
+    const auto route = RouteMonitor::ProcessingGeneration();
+    if (!route || *actual <= 0 || *actual > requested || *actual > std::numeric_limits<uint32_t>::max()) return;
+    const auto frames = static_cast<uint32_t>(*actual);
+    if (!ctx->format.Fits(data, frames)) return;
     ScopedDspGuard guard;
     if (guard.entered && PipelineCoordinator::TryAcquire(AudioPipelineKind::AVPlayer)) {
-        ctx->dsp->ProcessAudioBufferList(bufferListInOut,
-                                         static_cast<uint32_t>(*numberFramesOut),
-                                         ctx->asbd,
-                                         wantSpatial,
-                                         CurrentDspParamsFromConfig());
+        if (*flags & kMTAudioProcessingTapFlag_StartOfStream) ctx->dsp.Reset();
+        ctx->dsp.ProcessAudioBufferList(data, frames, ctx->format, route);
     }
 }
 
-MTAudioProcessingTapRef CreateSpatialTap() {
-    MTAudioProcessingTapCallbacks callbacks{};
-    callbacks.version = kMTAudioProcessingTapCallbacksVersion_0;
-    callbacks.clientInfo = nullptr;
-    callbacks.init = TapInit;
-    callbacks.finalize = TapFinalize;
-    callbacks.prepare = TapPrepare;
-    callbacks.unprepare = TapUnprepare;
-    callbacks.process = TapProcess;
-
-    MTAudioProcessingTapRef tap = nullptr;
-    OSStatus st = MTAudioProcessingTapCreate(kCFAllocatorDefault,
-                                             &callbacks,
-                                             kMTAudioProcessingTapCreationFlag_PostEffects,
-                                             &tap);
-    return (st == noErr) ? tap : nullptr;
+bool ProtectionIsClear(AVAsset *asset) {
+    if ([asset statusOfValueForKey:@"hasProtectedContent" error:nullptr] != AVKeyValueStatusLoaded) {
+        Trace(AudioEvent::UnknownProtection);
+        return false;
+    }
+    if (asset.hasProtectedContent) {
+        Trace(AudioEvent::ProtectedItem);
+        return false;
+    }
+    return true;
 }
 
-bool MixAlreadyHasTap(AVAudioMix *mix) {
-    if (!mix) return false;
-    for (AVAudioMixInputParameters *p in mix.inputParameters) {
-        if (p.audioTapProcessor != nullptr) {
-            return true;
-        }
-    }
+bool SupportsMixedTrack() {
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000
+    if (@available(iOS 27.0, *)) return true;
+#endif
     return false;
 }
 
-AVAssetTrack *FindAudioTrack(AVPlayerItem *item) {
-    if (!item) return nil;
-    // 1. Prefer AVPlayerItem.tracks (populated for HLS / streaming AVURLAssets once ready).
-    for (AVPlayerItemTrack *itemTrack in item.tracks) {
-        AVAssetTrack *at = itemTrack.assetTrack;
-        if (at && [at.mediaType isEqualToString:AVMediaTypeAudio]) {
-            return at;
-        }
-    }
-    // 2. Fallback to AVAsset.tracks (for progressive / local assets).
-    AVAsset *asset = item.asset;
-    if (asset && [asset statusOfValueForKey:@"tracks" error:nil] == AVKeyValueStatusLoaded) {
-        NSArray<AVAssetTrack *> *audioTracks = [asset tracksWithMediaType:AVMediaTypeAudio];
-        if (audioTracks.count > 0) {
-            return audioTracks.firstObject;
-        }
-    }
-    return nil;
-}
-
-AVAudioMix *InjectTapIntoMix(AVAudioMix *existingMix, AVAssetTrack *audioTrack) {
-    if (!audioTrack) return existingMix;
-    if (MixAlreadyHasTap(existingMix)) return existingMix;
-
-    MTAudioProcessingTapRef tap = CreateSpatialTap();
-    if (!tap) return existingMix;
-
-    AVMutableAudioMix *mutableMix = [AVMutableAudioMix audioMix];
-    NSMutableArray<AVAudioMixInputParameters *> *newParams = [NSMutableArray array];
-    bool attachedToExistingParam = false;
-
-    if (existingMix) {
-        for (AVAudioMixInputParameters *p in existingMix.inputParameters) {
-            AVMutableAudioMixInputParameters *mp = [p mutableCopy];
-            if (!attachedToExistingParam && mp.trackID == audioTrack.trackID) {
-                mp.audioTapProcessor = tap;
-                attachedToExistingParam = true;
-            }
-            [newParams addObject:mp];
-        }
-    }
-
-    if (!attachedToExistingParam) {
-        AVMutableAudioMixInputParameters *params = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:audioTrack];
-        params.audioTapProcessor = tap;
-        [newParams addObject:params];
-    }
-
-    CFRelease(tap);
-    mutableMix.inputParameters = newParams;
-    return mutableMix;
-}
-
-void ApplyTapNowIfPossible(AVPlayerItem *item) {
-    if (!item) return;
-    AVAsset *asset = item.asset;
-    if (asset &&
-        [asset statusOfValueForKey:@"hasProtectedContent" error:nil] == AVKeyValueStatusLoaded &&
-        asset.hasProtectedContent) {
+void InstallMix(AVPlayerItem *item, AVAsset *asset) {
+    if (!item || item.asset != asset || item.audioMix) return;
+    if (!ProtectionIsClear(asset)) {
+        if ([asset statusOfValueForKey:@"hasProtectedContent" error:nullptr] != AVKeyValueStatusLoaded)
+            objc_setAssociatedObject(item, &itemAttemptKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
     }
-
-    AVAudioMix *currentMix = item.audioMix;
-    if (MixAlreadyHasTap(currentMix)) return;
-
-    AVAssetTrack *audioTrack = FindAudioTrack(item);
-    if (!audioTrack) return;
-
-    AVAudioMix *merged = InjectTapIntoMix(currentMix, audioTrack);
-    if (merged && merged != currentMix) {
-        tInSpatialSetAudioMix = true;
-        item.audioMix = merged;
-        tInSpatialSetAudioMix = false;
+    NSMutableArray<AVMutableAudioMixInputParameters *> *params = [NSMutableArray array];
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000
+    if (@available(iOS 27.0, *)) {
+        AVMutableAudioMixInputParameters *all = [AVMutableAudioMixInputParameters audioMixInputParameters];
+        all.trackID = AVAudioMixInputParametersTrackMixID;
+        [params addObject:all];
     }
-}
-
-} // namespace
-} // namespace spatial
-
-// KVO helper for HLS / streaming AVPlayerItems whose audio tracks appear only when ReadyToPlay.
-@interface SpatialPlayerItemObserver : NSObject
-@property (nonatomic, unsafe_unretained) AVPlayerItem *observedItem;
-@property (nonatomic, assign) BOOL attached;
-@end
-
-@implementation SpatialPlayerItemObserver
-
-- (instancetype)initWithItem:(AVPlayerItem *)item {
-    self = [super init];
-    if (self && item) {
-        _observedItem = item;
-        _attached = NO;
-        [item addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionNew context:&spatial::kSpatialKvoContext];
-        [item addObserver:self forKeyPath:@"tracks" options:NSKeyValueObservingOptionNew context:&spatial::kSpatialKvoContext];
-    }
-    return self;
-}
-
-- (void)stopObserving {
-    if (_observedItem) {
-        @try {
-            [_observedItem removeObserver:self forKeyPath:@"status" context:&spatial::kSpatialKvoContext];
-            [_observedItem removeObserver:self forKeyPath:@"tracks" context:&spatial::kSpatialKvoContext];
-        } @catch (NSException * __unused e) {
+#endif
+    if (!params.count) {
+        if ([asset isKindOfClass:[AVURLAsset class]]) {
+            NSString *ext = ((AVURLAsset *)asset).URL.pathExtension.lowercaseString;
+            if ([ext isEqualToString:@"m3u8"] || [ext isEqualToString:@"m3u"]) { Trace(AudioEvent::UnsupportedItem); return; }
         }
-        _observedItem = nil;
+        if ([asset statusOfValueForKey:@"tracks" error:nullptr] != AVKeyValueStatusLoaded) {
+            objc_setAssociatedObject(item, &itemAttemptKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
+        for (AVAssetTrack *track in [asset tracksWithMediaType:AVMediaTypeAudio]) {
+            if (track.trackID != kCMPersistentTrackID_Invalid)
+                [params addObject:[AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track]];
+        }
     }
-}
+    if (!params.count) { Trace(AudioEvent::UnsupportedItem); return; }
 
-- (void)dealloc {
-    [self stopObserving];
-}
+    __weak AVPlayerItem *weakItem = item;
+    __block __weak AVAudioMix *installedMix = nil;
+    __attribute__((objc_precise_lifetime)) dispatch_source_t fallback = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, dispatch_get_main_queue());
+    if (!fallback) return;
+    dispatch_source_set_event_handler(fallback, ^{
+        AVPlayerItem *owner = weakItem;
+        AVAudioMix *ours = installedMix;
+        if (owner && ours && owner.audioMix == ours) owner.audioMix = nil;
+    });
+    dispatch_resume(fallback);
 
-- (void)observeValueForKeyPath:(NSString *)keyPath
-                      ofObject:(id)object
-                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
-                       context:(void *)context {
-    (void)keyPath;
-    (void)change;
-    if (context != &spatial::kSpatialKvoContext) {
-        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
-        return;
+    MTAudioProcessingTapCallbacks cb{};
+    cb.version = kMTAudioProcessingTapCallbacksVersion_0;
+    cb.clientInfo = (__bridge void *)fallback;
+    cb.init = TapInit; cb.finalize = TapFinalize; cb.prepare = TapPrepare;
+    cb.unprepare = TapUnprepare; cb.process = TapProcess;
+    for (AVMutableAudioMixInputParameters *p in params) {
+        MTAudioProcessingTapRef tap = nullptr;
+        if (MTAudioProcessingTapCreate(kCFAllocatorDefault, &cb, kMTAudioProcessingTapCreationFlag_PostEffects, &tap) != noErr || !tap)
+            return;
+        p.audioTapProcessor = tap;
+        CFRelease(tap);
     }
-    if (_attached || ![object isKindOfClass:[AVPlayerItem class]]) return;
-    AVPlayerItem *item = (AVPlayerItem *)object;
-    if (spatial::FindAudioTrack(item) != nil) {
-        _attached = YES;
-        __weak AVPlayerItem *weakItem = item;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            AVPlayerItem *strongItem = weakItem;
-            if (strongItem) {
-                spatial::ApplyTapNowIfPossible(strongItem);
-            }
-        });
-    }
+    AVMutableAudioMix *mix = [AVMutableAudioMix audioMix];
+    mix.inputParameters = params;
+    if (item.audioMix || !ProtectionIsClear(asset)) return;
+    item.audioMix = mix;
+    installedMix = item.audioMix;
+    Trace(AudioEvent::TapAttached);
 }
-
-@end
-
-namespace spatial {
-namespace {
 
 void AttachTapToPlayerItemIfEligible(AVPlayerItem *item) {
     if (!item) return;
-
-    // Install KVO observer once per item so HLS streams attach as soon as tracks populate.
-    if (!objc_getAssociatedObject(item, kSpatialObserverAssocKey)) {
-        SpatialPlayerItemObserver *obs = [[SpatialPlayerItemObserver alloc] initWithItem:item];
-        objc_setAssociatedObject(item, kSpatialObserverAssocKey, obs, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-
-    AVAsset *asset = item.asset;
-    if (!asset) return;
-
     __weak AVPlayerItem *weakItem = item;
-    [asset loadValuesAsynchronouslyForKeys:@[@"tracks", @"hasProtectedContent"] completionHandler:^{
-        AVPlayerItem *strongItem = weakItem;
-        if (!strongItem) return;
-
-        NSError *err = nil;
-        if ([asset statusOfValueForKey:@"hasProtectedContent" error:&err] == AVKeyValueStatusLoaded &&
-            asset.hasProtectedContent) {
-            return;
-        }
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            AVPlayerItem *finalItem = weakItem;
-            if (finalItem) {
-                ApplyTapNowIfPossible(finalItem);
-            }
-        });
-    }];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        AVPlayerItem *owner = weakItem;
+        if (!owner || owner.audioMix || objc_getAssociatedObject(owner, &itemAttemptKey)) return;
+        AVAsset *asset = owner.asset;
+        if (!asset) return;
+        objc_setAssociatedObject(owner, &itemAttemptKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        NSArray *keys = SupportsMixedTrack() ? @[@"hasProtectedContent"] : @[@"hasProtectedContent", @"tracks"];
+        [asset loadValuesAsynchronouslyForKeys:keys completionHandler:^{
+            dispatch_async(dispatch_get_main_queue(), ^{ InstallMix(weakItem, asset); });
+        }];
+    });
 }
-
 } // namespace
 } // namespace spatial
 
 @interface AVPlayerItem (SpatialAudioHook)
-- (void)spatial_setAudioMix:(AVAudioMix *)audioMix;
+- (instancetype)spatial_initWithAsset:(AVAsset *)asset automaticallyLoadedAssetKeys:(NSArray *)keys __attribute__((objc_method_family(init)));
+- (instancetype)spatial_initWithAsset:(AVAsset *)asset __attribute__((objc_method_family(init)));
+- (instancetype)spatial_itemInitWithURL:(NSURL *)url __attribute__((objc_method_family(init)));
 @end
-
 @implementation AVPlayerItem (SpatialAudioHook)
-
-- (void)spatial_setAudioMix:(AVAudioMix *)audioMix {
-    if (spatial::tInSpatialSetAudioMix) {
-        [self spatial_setAudioMix:audioMix];
-        return;
-    }
-    // If the app sets its own volume/loudness audioMix (without an audioTapProcessor),
-    // preserve its parameters and keep our Spatial tap attached.
-    AVAudioMix *finalMix = audioMix;
-    if (audioMix && !spatial::MixAlreadyHasTap(audioMix)) {
-        AVAsset *asset = self.asset;
-        BOOL isProtected = (asset &&
-                            [asset statusOfValueForKey:@"hasProtectedContent" error:nil] == AVKeyValueStatusLoaded &&
-                            asset.hasProtectedContent);
-        if (!isProtected) {
-            AVAssetTrack *audioTrack = spatial::FindAudioTrack(self);
-            if (audioTrack) {
-                finalMix = spatial::InjectTapIntoMix(audioMix, audioTrack);
-            }
-        }
-    }
-    [self spatial_setAudioMix:finalMix];
+- (instancetype)spatial_initWithAsset:(AVAsset *)asset automaticallyLoadedAssetKeys:(NSArray *)keys {
+    self = [self spatial_initWithAsset:asset automaticallyLoadedAssetKeys:keys];
+    spatial::AttachTapToPlayerItemIfEligible(self);
+    return self;
 }
-
+- (instancetype)spatial_initWithAsset:(AVAsset *)asset {
+    self = [self spatial_initWithAsset:asset];
+    spatial::AttachTapToPlayerItemIfEligible(self);
+    return self;
+}
+- (instancetype)spatial_itemInitWithURL:(NSURL *)url {
+    self = [self spatial_itemInitWithURL:url];
+    spatial::AttachTapToPlayerItemIfEligible(self);
+    return self;
+}
 @end
 
 @interface AVPlayer (SpatialAudioHook)
-- (instancetype)spatial_initWithPlayerItem:(AVPlayerItem *)item;
+- (instancetype)spatial_initWithURL:(NSURL *)url __attribute__((objc_method_family(init)));
+- (instancetype)spatial_initWithPlayerItem:(AVPlayerItem *)item __attribute__((objc_method_family(init)));
 - (void)spatial_replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item;
 @end
 
 @implementation AVPlayer (SpatialAudioHook)
+- (instancetype)spatial_initWithURL:(NSURL *)url {
+    self = [self spatial_initWithURL:url];
+    spatial::AttachTapToPlayerItemIfEligible(self.currentItem);
+    return self;
+}
 
 - (instancetype)spatial_initWithPlayerItem:(AVPlayerItem *)item {
-    if (item) {
-        spatial::AttachTapToPlayerItemIfEligible(item);
-    }
-    return [self spatial_initWithPlayerItem:item];
+    self = [self spatial_initWithPlayerItem:item];
+    spatial::AttachTapToPlayerItemIfEligible(self.currentItem);
+    return self;
 }
 
 - (void)spatial_replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item {
@@ -345,17 +212,16 @@ void AttachTapToPlayerItemIfEligible(AVPlayerItem *item) {
 @end
 
 @interface AVQueuePlayer (SpatialAudioHook)
-- (instancetype)spatial_initWithItems:(NSArray<AVPlayerItem *> *)items;
+- (instancetype)spatial_initWithItems:(NSArray<AVPlayerItem *> *)items __attribute__((objc_method_family(init)));
 - (void)spatial_insertItem:(AVPlayerItem *)item afterItem:(AVPlayerItem *)afterItem;
 @end
 
 @implementation AVQueuePlayer (SpatialAudioHook)
 
 - (instancetype)spatial_initWithItems:(NSArray<AVPlayerItem *> *)items {
-    for (AVPlayerItem *item in items) {
-        spatial::AttachTapToPlayerItemIfEligible(item);
-    }
-    return [self spatial_initWithItems:items];
+    self = [self spatial_initWithItems:items];
+    for (AVPlayerItem *item in self.items) spatial::AttachTapToPlayerItemIfEligible(item);
+    return self;
 }
 
 - (void)spatial_insertItem:(AVPlayerItem *)item afterItem:(AVPlayerItem *)afterItem {
@@ -376,10 +242,17 @@ void InstallAVPlayerHook() {
             Method m1 = class_getInstanceMethod(cls, origSel);
             Method m2 = class_getInstanceMethod(cls, newSel);
             if (m1 && m2) {
-                method_exchangeImplementations(m1, m2);
+                if (class_addMethod(cls, origSel, method_getImplementation(m2), method_getTypeEncoding(m2))) {
+                    class_replaceMethod(cls, newSel, method_getImplementation(m1), method_getTypeEncoding(m1));
+                } else {
+                    method_exchangeImplementations(m1, m2);
+                }
             }
         };
-        swizzle([AVPlayerItem class], @selector(setAudioMix:), @selector(spatial_setAudioMix:));
+        swizzle([AVPlayerItem class], @selector(initWithAsset:automaticallyLoadedAssetKeys:), @selector(spatial_initWithAsset:automaticallyLoadedAssetKeys:));
+        swizzle([AVPlayerItem class], @selector(initWithAsset:), @selector(spatial_initWithAsset:));
+        swizzle([AVPlayerItem class], @selector(initWithURL:), @selector(spatial_itemInitWithURL:));
+        swizzle([AVPlayer class], @selector(initWithURL:), @selector(spatial_initWithURL:));
         swizzle([AVPlayer class], @selector(initWithPlayerItem:), @selector(spatial_initWithPlayerItem:));
         swizzle([AVPlayer class], @selector(replaceCurrentItemWithPlayerItem:), @selector(spatial_replaceCurrentItemWithPlayerItem:));
         swizzle([AVQueuePlayer class], @selector(initWithItems:), @selector(spatial_initWithItems:));

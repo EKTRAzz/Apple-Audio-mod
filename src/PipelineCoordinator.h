@@ -6,12 +6,10 @@
 namespace spatial {
 
 enum class AudioPipelineKind : int {
-    None                 = 0,
-    AudioUnit            = 1,  // AudioUnit / AUGraph / AVAudioEngine (RemoteIO / VoiceProcessingIO)
-    AudioQueue           = 2,  // AudioToolbox AudioQueue (Linear PCM)
-    AVPlayer             = 3,  // AVFoundation AVPlayer / AVQueuePlayer (MTAudioProcessingTap)
-    SampleBufferRenderer = 4,  // AVFoundation AVSampleBufferAudioRenderer (PCM & in-process AAC/Opus decode)
-    AudioUnitBridge      = 5,  // Forced AVSampleBufferAudioRenderer -> RemoteIO AudioUnit low-latency bridge
+    None       = 0,
+    AudioUnit  = 1,  // AudioUnit / AUGraph / AVAudioEngine (RemoteIO / VoiceProcessingIO)
+    AudioQueue = 2,  // AudioToolbox AudioQueue (Linear PCM)
+    AVPlayer   = 3,  // AVFoundation AVPlayer / AVQueuePlayer (MTAudioProcessingTap)
 };
 
 // Single-Winner Exclusive Pipeline Coordinator:
@@ -31,7 +29,6 @@ public:
 
     // Current winning pipeline (for diagnostics/logging).
     static AudioPipelineKind ActivePipeline();
-    static void GetStatus(AudioPipelineKind *outKind, bool *outStreamingNow);
 };
 
 // RAII per-thread re-entrancy guard (prevents nested callbacks on the same thread from double-DSP).
