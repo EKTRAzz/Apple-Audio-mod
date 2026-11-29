@@ -7,32 +7,32 @@ on:
   workflow_dispatch:
     inputs:
       headroom_db:
-        description: 'Headroom gain in dB (e.g. -2.5f, -4.0f, 0.0f)'
+        description: 'Headroom in dB, for example -2.5f'
         required: false
         default: '-2.5f'
+      diagnostics:
+        description: 'Log audio API counters'
+        type: boolean
+        default: false
 
 jobs:
   build:
     runs-on: macos-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Fetch facebook/fishhook
-        run: |
-          mkdir -p third_party
-          git clone --depth 1 https://github.com/facebook/fishhook.git third_party/fishhook
-
-      - name: Build Matrix and Front dylibs (iOS arm64)
+      - uses: actions/checkout@v4
+      - name: Test PCM transitions and framework loading
+        run: make test test-images
+      - name: Build and sign both iOS libraries
         env:
           HEADROOM_DB: ${{ github.event.inputs.headroom_db || '-2.5f' }}
+          ENABLE_AUDIO_DIAGNOSTICS: ${{ github.event.inputs.diagnostics == 'true' && '1' || '0' }}
         run: |
-          make all HEADROOM_DB="$HEADROOM_DB"
-          ls -lh build/
+          [[ "$HEADROOM_DB" =~ ^[-+]?[0-9]+([.][0-9]+)?f?$ ]] || exit 2
+          make all
           file build/*.dylib
-
-      - name: Upload built dylibs
-        uses: actions/upload-artifact@v4
+          otool -L build/SpatialDSP_ApplePro2_Matrix.dylib
+      - uses: actions/upload-artifact@v4
         with:
           name: SpatialDSP-ApplePro2-iOS-arm64
-          path: build/*.dylib
+          path: build/SpatialDSP_ApplePro2_*.dylib
+          if-no-files-found: error
