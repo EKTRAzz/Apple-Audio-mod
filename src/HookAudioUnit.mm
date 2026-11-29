@@ -10,11 +10,17 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 namespace spatial {
 namespace {
+
+// Match the render function types declared by the SDK used for this build.
+#ifndef CA_REALTIME_API
+#define CA_REALTIME_API
+#endif
 
 struct Unit;
 struct Callback {
@@ -22,8 +28,9 @@ struct Callback {
     AURenderCallbackStruct app;
 };
 struct Unit {
-    explicit Unit(AudioUnit handle) : unit(handle) {}
+    Unit(AudioUnit handle, uint64_t id) : unit(handle), serial(id) {}
     AudioUnit unit;
+    const uint64_t serial;
     SpatialStreamProcessor dsp;
     PublishedFormats formats;
     dispatch_source_t refreshSource = nullptr;
@@ -38,13 +45,39 @@ struct Unit {
 struct Registry {
     std::mutex mutex;
     std::unordered_map<AudioUnit, std::shared_ptr<Unit>> units;
+    uint64_t nextSerial = 0;
 };
 Registry &Units() { static Registry r; return r; }
 
-std::shared_ptr<Unit> FindUnit(AudioUnit key, bool render = false) {
+// The high bit closes admission while a control thread edits the map. Render
+// readers never wait or take ownership of a Unit. Only control threads destroy it.
+constexpr unsigned editing = 1u << 31;
+std::atomic<unsigned> renderReaders{0};
+static_assert(decltype(renderReaders)::is_always_lock_free);
+struct RegistryEdit {
+    RegistryEdit() {
+        renderReaders.fetch_or(editing);
+        while (renderReaders.load() != editing) std::this_thread::yield();
+    }
+    ~RegistryEdit() { renderReaders.fetch_and(~editing); }
+};
+template<class Visit>
+void VisitRenderUnit(AudioUnit key, Visit visit) {
+    const unsigned previous = renderReaders.fetch_add(1);
+    if (!(previous & editing)) {
+        const auto &units = Units().units;
+        auto it = units.find(key);
+        if (it != units.end()) {
+            Unit &ctx = *it->second;
+            if (ctx.live.load() && !ctx.wrapped.load() && !ctx.notify.load()) visit(ctx);
+        }
+    }
+    renderReaders.fetch_sub(1);
+}
+
+std::shared_ptr<Unit> FindUnit(AudioUnit key) {
     auto &r = Units();
-    std::unique_lock<std::mutex> lock(r.mutex, std::defer_lock);
-    if (render) { if (!lock.try_lock()) return {}; } else { lock.lock(); }
+    std::lock_guard<std::mutex> lock(r.mutex);
     auto it = r.units.find(key);
     return it == r.units.end() ? nullptr : it->second;
 }
@@ -86,9 +119,11 @@ std::shared_ptr<Unit> Track(AudioUnit unit) {
     std::shared_ptr<Unit> ctx;
     {
         std::lock_guard<std::mutex> lock(r.mutex);
-        auto &slot = r.units[unit];
-        if (slot) return slot;
-        ctx = slot = std::make_shared<Unit>(unit);
+        auto it = r.units.find(unit);
+        if (it != r.units.end()) return it->second;
+        ctx = std::make_shared<Unit>(unit, ++r.nextSerial);
+        RegistryEdit edit;
+        r.units.emplace(unit, ctx);
         PipelineCoordinator::RegisterStream(AudioPipelineKind::AudioUnit);
     }
     std::weak_ptr<Unit> weak = ctx;
@@ -114,7 +149,7 @@ void Process(Unit &ctx, const RenderFormat &stamp, AudioUnitRenderActionFlags *f
 }
 
 OSStatus Wrapped(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *time,
-                 UInt32 bus, UInt32 frames, AudioBufferList *data) {
+                 UInt32 bus, UInt32 frames, AudioBufferList *data) CA_REALTIME_API {
     Trace(AudioEvent::RenderCallback);
     auto &cb = *static_cast<Callback *>(ref);
     const auto before = cb.owner->formats.Read(true, RouteMonitor::ProcessingGeneration());
@@ -123,7 +158,7 @@ OSStatus Wrapped(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeSt
     return status;
 }
 OSStatus Post(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *,
-              UInt32 bus, UInt32 frames, AudioBufferList *data) {
+              UInt32 bus, UInt32 frames, AudioBufferList *data) CA_REALTIME_API {
     if (bus != 0 || !flags) return noErr;
     auto &ctx = *static_cast<Unit *>(ref);
     struct Pending { Unit *owner{}; RenderFormat format{}; UInt32 frames{}; };
@@ -210,15 +245,19 @@ OSStatus OnNotify(AudioUnit unit, AURenderCallback proc, void *ref) {
     return st;
 }
 OSStatus OnRender(AudioUnit unit, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *time,
-                  UInt32 bus, UInt32 frames, AudioBufferList *data) {
+                  UInt32 bus, UInt32 frames, AudioBufferList *data) CA_REALTIME_API {
     Trace(AudioEvent::AudioUnitRender);
     const auto route = RouteMonitor::ProcessingGeneration();
-    auto ctx = route && bus == 0 ? FindUnit(unit, true) : nullptr;
-    const bool fallback = ctx && !ctx->wrapped.load() && !ctx->notify.load();
-    const auto before = fallback ? ctx->formats.Read(false, route) : RenderFormat{};
+    RenderFormat before{};
+    uint64_t serial = 0;
+    if (route && bus == 0) VisitRenderUnit(unit, [&](Unit &ctx) {
+        serial = ctx.serial;
+        before = ctx.formats.Read(false, route);
+    });
     auto st = AudioUnitRender(unit, flags, time, bus, frames, data);
-    if (st == noErr && fallback && !ctx->wrapped.load() && !ctx->notify.load())
-        Process(*ctx, before, flags, bus, frames, data);
+    if (st == noErr && serial) VisitRenderUnit(unit, [&](Unit &ctx) {
+        if (ctx.serial == serial) Process(ctx, before, flags, bus, frames, data);
+    });
     return st;
 }
 OSStatus OnDispose(AudioComponentInstance instance) {
@@ -233,7 +272,10 @@ OSStatus OnDispose(AudioComponentInstance instance) {
     {
         std::lock_guard<std::mutex> lock(r.mutex);
         auto it = r.units.find(instance);
-        if (it != r.units.end() && it->second == ctx) r.units.erase(it);
+        if (it != r.units.end() && it->second == ctx) {
+            RegistryEdit edit;
+            r.units.erase(it);
+        }
     }
     auto st = AudioComponentInstanceDispose(instance);
     if (st == noErr) {
@@ -242,6 +284,7 @@ OSStatus OnDispose(AudioComponentInstance instance) {
         bool restored;
         {
             std::lock_guard<std::mutex> lock(r.mutex);
+            RegistryEdit edit;
             restored = r.units.emplace(instance, ctx).second;
         }
         if (restored) { ctx->live.store(true); Refresh(*ctx); }
@@ -259,6 +302,7 @@ void RefreshAudioUnitFormats() {
 }
 
 void InstallAudioUnitHook() {
+    (void)Units(); // Initialize the registry before any render import becomes visible.
     const AudioImport list[] = {
         BindAudio("AudioUnitSetProperty", &AudioUnitSetProperty, &OnSet),
         BindAudio("AudioUnitAddRenderNotify", &AudioUnitAddRenderNotify, &OnNotify),
