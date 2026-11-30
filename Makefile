@@ -18,6 +18,7 @@ FLAGS = -arch arm64 -miphoneos-version-min=15.0 -isysroot "$(SDK)" -O3 -fPIC -fo
     -DENABLE_HOOK_AVPLAYER=$(ENABLE_HOOK_AVPLAYER) -DENABLE_AUDIO_DIAGNOSTICS=$(ENABLE_AUDIO_DIAGNOSTICS)
 
 CORE := src/Convolver.cpp src/EqualizerDSP.cpp src/SpatialEngine.mm
+TEST_SOURCES := $(CORE) src/PipelineCoordinator.mm
 SOURCES := $(CORE) src/EqualizerEngine.mm src/RouteMonitor.mm src/PipelineCoordinator.mm \
     src/SymbolHook.mm src/AudioDiagnostics.mm src/HookAudioUnit.mm src/HookAudioQueue.mm \
     src/HookAVPlayer.mm src/EQUIOverlay.mm src/Entry.mm
@@ -48,7 +49,7 @@ HOST_TYPES := $(if $(filter Darwin,$(shell uname -s)),,-Itests/host)
 test: | $(OUT_DIR)
 	@set -e; for mode in 1 2; do \
 	    $(HOST_CXX) -std=c++17 -O2 -Wall -Wextra -Werror -Isrc $(HOST_TYPES) \
-	        -DSPATIAL_MODE=$$mode -x c++ $(CORE) tests/pcm.cpp -o $(OUT_DIR)/pcm-$$mode; \
+	        -DSPATIAL_MODE=$$mode -x c++ $(TEST_SOURCES) tests/pcm.cpp -o $(OUT_DIR)/pcm-$$mode; \
 	    $(OUT_DIR)/pcm-$$mode; \
 	done
 

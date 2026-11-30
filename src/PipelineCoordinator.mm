@@ -1,7 +1,7 @@
 #include "PipelineCoordinator.h"
 
 #include <atomic>
-#include <time.h>
+#include <chrono>
 
 namespace spatial {
 
@@ -16,13 +16,9 @@ constexpr uint64_t kIdleReleaseTimeoutNs = 1500000000ULL;
 thread_local int tDspDepth = 0;
 
 inline uint64_t MonotonicNowNs() {
-#if defined(CLOCK_UPTIME_RAW)
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
-#endif
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 } // namespace
 

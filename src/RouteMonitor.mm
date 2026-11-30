@@ -17,6 +17,8 @@ std::atomic<double> gSessionSampleRate{0.0};
 std::atomic<const char *> gRouteLabel{"Unknown"};
 id gRouteObserver = nil;
 id gInterruptionObserver = nil;
+id gMediaResetObserver = nil;
+std::atomic<uint64_t> gPendingRefreshSeq{0};
 
 bool EvaluateCurrentRoute() {
     @autoreleasepool {
@@ -82,17 +84,29 @@ bool EvaluateCurrentRoute() {
             } else if ([type isEqualToString:AVAudioSessionPortBluetoothA2DP]) {
                 hasHeadphoneOutput = true;
                 matchedLabel = "Bluetooth A2DP";
-            } else if ([type isEqualToString:AVAudioSessionPortBluetoothLE]) {
-                hasHeadphoneOutput = true;
-                matchedLabel = "Bluetooth LE";
             } else if ([type isEqualToString:AVAudioSessionPortUSBAudio]) {
                 hasHeadphoneOutput = true;
                 matchedLabel = "USB Audio";
+            } else if (@available(iOS 16.0, *)) {
+                if ([type isEqualToString:AVAudioSessionPortBluetoothLE]) {
+                    hasHeadphoneOutput = true;
+                    matchedLabel = "Bluetooth LE";
+                }
             }
         }
         gRouteLabel.store(matchedLabel, std::memory_order_relaxed);
         return hasHeadphoneOutput;
     }
+}
+
+void ScheduleDelayedRefresh() {
+    const uint64_t seq = gPendingRefreshSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(150 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        if (gPendingRefreshSeq.load(std::memory_order_relaxed) == seq) {
+            RouteMonitor::RefreshNow();
+        }
+    });
 }
 } // namespace
 
@@ -108,6 +122,7 @@ void RouteMonitor::Initialize() {
                                      usingBlock:^(NSNotification * _Nonnull note) {
             (void)note;
             RefreshNow();
+            ScheduleDelayedRefresh();
         }];
 
         gInterruptionObserver = [nc addObserverForName:AVAudioSessionInterruptionNotification
@@ -116,6 +131,15 @@ void RouteMonitor::Initialize() {
                                             usingBlock:^(NSNotification * _Nonnull note) {
             (void)note;
             RefreshNow();
+        }];
+
+        gMediaResetObserver = [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification
+                                              object:nil
+                                               queue:nil
+                                          usingBlock:^(NSNotification * _Nonnull note) {
+            (void)note;
+            RefreshNow();
+            ScheduleDelayedRefresh();
         }];
     });
 }

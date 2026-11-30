@@ -1,6 +1,8 @@
 #include <AudioToolbox/AudioToolbox.h>
 #include <cstdio>
 #include <dlfcn.h>
+#include <thread>
+#include <vector>
 
 extern "C" void InstallTestObserver();
 extern "C" OSStatus EarlyCall();
@@ -9,6 +11,11 @@ int main() {
     UInt32 bytes = 0;
     if (AudioFormatGetPropertyInfo(0, 0, nullptr, &bytes) != 27419) { std::puts("main import missed"); return 1; }
     if (EarlyCall() != 27419) { std::puts("preloaded framework missed"); return 1; }
+
+    // Ensure dlsym(..., nullptr) passes through safely without crashing on null name.
+    void *nullSym = dlsym(RTLD_DEFAULT, nullptr);
+    if (nullSym != nullptr) { std::puts("unexpected non-null symbol for nullptr"); return 1; }
+
     auto lib = dlopen("./Late.framework/Late", RTLD_NOW | RTLD_LOCAL);
     if (!lib) { std::puts(dlerror()); return 1; }
     auto late = reinterpret_cast<OSStatus (*)()>(dlsym(lib, "LateCall"));
@@ -16,5 +23,24 @@ int main() {
     auto resolved = reinterpret_cast<decltype(&AudioFormatGetPropertyInfo)>(dlsym(RTLD_DEFAULT, "AudioFormatGetPropertyInfo"));
     if (!resolved || resolved(0, 0, nullptr, &bytes) != 27419) { std::puts("lookup missed"); return 1; }
     dlclose(lib);
-    std::puts("main, preloaded framework, late framework, and explicit lookup passed");
+
+    // Concurrent dlopen across multiple dynamic frameworks exercises SymbolHook page-protection mutex.
+    bool concurrentOk = true;
+    std::vector<std::thread> workers;
+    const char *paths[2] = {"./Late.framework/Late", "./LateTwo.framework/LateTwo"};
+    const char *syms[2] = {"LateCall", "LateTwoCall"};
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&, t]() {
+            const int idx = t % 2;
+            void *h = dlopen(paths[idx], RTLD_NOW | RTLD_LOCAL);
+            if (!h) { concurrentOk = false; return; }
+            auto fn = reinterpret_cast<OSStatus (*)()>(dlsym(h, syms[idx]));
+            if (!fn || fn() != 27419) concurrentOk = false;
+            dlclose(h);
+        });
+    }
+    for (auto &w : workers) w.join();
+    if (!concurrentOk) { std::puts("concurrent dlopen framework missed"); return 1; }
+
+    std::puts("main, preloaded framework, late framework, null dlsym, and concurrent dlopen passed");
 }

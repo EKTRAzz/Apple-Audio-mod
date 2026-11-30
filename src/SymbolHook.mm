@@ -10,16 +10,23 @@
 #include <algorithm>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 
 namespace spatial {
 namespace {
-AudioImport imports[24]{};
+AudioImport imports[32]{};
 size_t importCount = 0;
 const void *ownHeader = nullptr;
 
+std::mutex &ProtectMutex() {
+    static std::mutex m;
+    return m;
+}
+
 void *AudioLookup(void *handle, const char *name) {
-    // These pseudo-handles use the caller's return address. Keep it intact.
-    if (handle == RTLD_NEXT || handle == RTLD_SELF) {
+    // These pseudo-handles use the caller's return address, and null names must
+    // pass straight through to dlsym without calling std::strcmp.
+    if (!name || handle == RTLD_NEXT || handle == RTLD_SELF) {
         [[clang::musttail]] return dlsym(handle, name);
     }
     for (size_t i = 0; i < importCount; ++i) {
@@ -92,7 +99,10 @@ struct Image {
 
 // A const import page may have writable maximum protection. Touch only the
 // matching data page in this task and restore its actual protection immediately.
+// Serialize across concurrent dlopen / dyld image-added callbacks so threads
+// touching slots on the same __DATA_CONST page never race on vm_protect state.
 bool ReplaceImport(void **slot, void *observed, void *replacement) {
+    std::lock_guard<std::mutex> lock(ProtectMutex());
     vm_address_t address = reinterpret_cast<vm_address_t>(slot), region = address;
     vm_size_t size = 0;
     vm_region_basic_info_data_64_t info{};
@@ -164,8 +174,13 @@ void ImageAdded(const mach_header *mh, intptr_t slide) {
 } // namespace
 
 void SymbolHook::Register(const AudioImport *entries, size_t count) {
-    for (size_t i = 0; i < count && importCount < std::size(imports); ++i)
+    for (size_t i = 0; i < count; ++i) {
+        if (importCount >= std::size(imports)) {
+            Trace(AudioEvent::ImportTableFull);
+            break;
+        }
         imports[importCount++] = entries[i];
+    }
 }
 
 void SymbolHook::ObserveImages() {

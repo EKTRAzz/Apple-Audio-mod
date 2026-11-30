@@ -35,7 +35,7 @@ struct Unit {
     PublishedFormats formats;
     dispatch_source_t refreshSource = nullptr;
     std::atomic<unsigned> formatSetters{0};
-    std::atomic<bool> wrapped{false}, notify{false}, changing{false}, live{true};
+    std::atomic<bool> wrapped{false}, notify{false}, changing{false}, live{true}, resetPending{false};
     std::atomic_flag processing = ATOMIC_FLAG_INIT;
     std::mutex formatMutex;
     std::recursive_mutex callbackMutex;
@@ -62,17 +62,22 @@ struct RegistryEdit {
     ~RegistryEdit() { renderReaders.fetch_and(~editing); }
 };
 template<class Visit>
-void VisitRenderUnit(AudioUnit key, Visit visit) {
+bool VisitRenderUnit(AudioUnit key, Visit visit) {
+    bool found = false;
     const unsigned previous = renderReaders.fetch_add(1);
     if (!(previous & editing)) {
         const auto &units = Units().units;
         auto it = units.find(key);
         if (it != units.end()) {
+            found = true;
             Unit &ctx = *it->second;
             if (ctx.live.load() && !ctx.wrapped.load() && !ctx.notify.load()) visit(ctx);
         }
+    } else {
+        found = true; // Avoid fallback Track() while a control edit holds the map.
     }
     renderReaders.fetch_sub(1);
+    return found;
 }
 
 std::shared_ptr<Unit> FindUnit(AudioUnit key) {
@@ -106,11 +111,13 @@ void Refresh(Unit &ctx) {
     const auto output = ReadFormat(ctx.unit, kAudioUnitScope_Output);
     ctx.formats.Publish(ticket, input, output);
 }
-void FormatChanged(void *ref, AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement bus) {
+void FormatChanged(void *, AudioUnit unit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement bus) {
     if (bus != 0) return;
-    auto &ctx = *static_cast<Unit *>(ref);
-    ctx.formats.Invalidate();
-    dispatch_source_merge_data(ctx.refreshSource, 1);
+    if (auto ctx = FindUnit(unit)) {
+        if (!ctx->live.load()) return;
+        ctx->formats.Invalidate();
+        if (ctx->refreshSource) dispatch_source_merge_data(ctx->refreshSource, 1);
+    }
 }
 
 std::shared_ptr<Unit> Track(AudioUnit unit) {
@@ -131,7 +138,7 @@ std::shared_ptr<Unit> Track(AudioUnit unit) {
                                                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
     dispatch_source_set_event_handler(ctx->refreshSource, ^{ if (auto owner = weak.lock()) Refresh(*owner); });
     dispatch_resume(ctx->refreshSource);
-    AudioUnitAddPropertyListener(unit, kAudioUnitProperty_StreamFormat, FormatChanged, ctx.get());
+    AudioUnitAddPropertyListener(unit, kAudioUnitProperty_StreamFormat, FormatChanged, nullptr);
     Refresh(*ctx);
     return ctx;
 }
@@ -142,10 +149,17 @@ void Process(Unit &ctx, const RenderFormat &stamp, AudioUnitRenderActionFlags *f
     if (!ctx.formats.Current(stamp, route) || bus != 0 || ctx.changing.load() || ctx.formatSetters.load() || !ctx.live.load() ||
         (flags && (*flags & (kAudioUnitRenderAction_OutputIsSilence | kAudioUnitRenderAction_PostRenderError))) ||
         !stamp.pcm.Fits(data, frames) || ctx.processing.test_and_set(std::memory_order_acquire)) return;
+    if (ctx.resetPending.exchange(false, std::memory_order_acq_rel)) ctx.dsp.Reset();
     ScopedDspGuard guard;
     if (guard.entered && PipelineCoordinator::TryAcquire(AudioPipelineKind::AudioUnit))
         ctx.dsp.ProcessAudioBufferList(data, frames, stamp.pcm, route);
     ctx.processing.clear(std::memory_order_release);
+}
+
+const RenderFormat &SelectFormat(const RenderFormat &primary, const RenderFormat &fallback,
+                                 AudioBufferList *data, UInt32 frames) {
+    if (primary.pcm.type != SampleType::Unsupported && primary.pcm.Fits(data, frames)) return primary;
+    return fallback;
 }
 
 OSStatus Wrapped(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *time,
@@ -161,17 +175,39 @@ OSStatus Post(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp
               UInt32 bus, UInt32 frames, AudioBufferList *data) CA_REALTIME_API {
     if (bus != 0 || !flags) return noErr;
     auto &ctx = *static_cast<Unit *>(ref);
-    struct Pending { Unit *owner{}; RenderFormat format{}; UInt32 frames{}; };
-    static thread_local Pending pending;
+    struct Pending { Unit *owner{}; RenderFormat output{}; RenderFormat input{}; UInt32 frames{}; };
+    struct PendingStack {
+        Pending items[8]{};
+        size_t depth = 0;
+    };
+    static thread_local PendingStack stack;
     if (*flags & kAudioUnitRenderAction_PreRender) {
-        pending = {&ctx, ctx.formats.Read(false, RouteMonitor::ProcessingGeneration()), frames};
+        if (stack.depth < 8) {
+            const auto route = RouteMonitor::ProcessingGeneration();
+            stack.items[stack.depth++] = {
+                &ctx,
+                ctx.formats.Read(false, route),
+                ctx.formats.Read(true, route),
+                frames
+            };
+        }
     }
     if (*flags & kAudioUnitRenderAction_PostRender) {
         Trace(AudioEvent::PostRender);
-        const Pending before = pending;
-        pending = {};
-        if (before.owner == &ctx && before.frames == frames && !ctx.wrapped.load())
-            Process(ctx, before.format, flags, bus, frames, data);
+        Pending before{};
+        bool matched = false;
+        for (size_t i = stack.depth; i > 0; --i) {
+            if (stack.items[i - 1].owner == &ctx && stack.items[i - 1].frames == frames) {
+                before = stack.items[i - 1];
+                stack.depth = i - 1;
+                matched = true;
+                break;
+            }
+        }
+        if (matched && !ctx.wrapped.load()) {
+            const auto &chosen = SelectFormat(before.output, before.input, data, frames);
+            Process(ctx, chosen, flags, bus, frames, data);
+        }
     }
     return noErr;
 }
@@ -205,12 +241,15 @@ OSStatus SetCallback(AudioUnit unit, const AURenderCallbackStruct *cb, Setter se
 OSStatus OnSet(AudioUnit unit, AudioUnitPropertyID id, AudioUnitScope scope, AudioUnitElement bus,
                const void *data, UInt32 bytes) {
     Trace(AudioEvent::AudioUnitSetProperty);
-    if (id == kAudioUnitProperty_SetRenderCallback && scope == kAudioUnitScope_Input && bus == 0 &&
-        data && bytes == sizeof(AURenderCallbackStruct)) {
+    if (id == kAudioUnitProperty_SetRenderCallback &&
+        (scope == kAudioUnitScope_Input || scope == kAudioUnitScope_Global) &&
+        bus == 0 && data && bytes == sizeof(AURenderCallbackStruct)) {
+        Trace(AudioEvent::AudioUnitSetRenderCallback);
         return SetCallback(unit, static_cast<const AURenderCallbackStruct *>(data),
                            [&](const AURenderCallbackStruct *v){ return AudioUnitSetProperty(unit, id, scope, bus, v, bytes); });
     }
     if (id == kAudioUnitProperty_StreamFormat && bus == 0) {
+        Trace(AudioEvent::AudioUnitSetStreamFormat);
         if (auto ctx = Track(unit)) {
             ctx->formatSetters.fetch_add(1);
             ctx->formats.Invalidate();
@@ -232,6 +271,12 @@ OSStatus OnGraph(AUGraph graph, AUNode node, UInt32 bus, const AURenderCallbackS
 void EnsurePost(Unit &ctx) {
     if (!ctx.notify.exchange(true) && AudioUnitAddRenderNotify(ctx.unit, Post, &ctx) != noErr) ctx.notify.store(false);
 }
+OSStatus OnNew(AudioComponent comp, AudioComponentInstance *outInstance) {
+    Trace(AudioEvent::AudioComponentInstanceNew);
+    auto st = AudioComponentInstanceNew(comp, outInstance);
+    if (st == noErr && outInstance && *outInstance) (void)Track(*outInstance);
+    return st;
+}
 OSStatus OnInitialize(AudioUnit unit) {
     Trace(AudioEvent::AudioUnitInitialize);
     auto st = AudioUnitInitialize(unit);
@@ -244,19 +289,43 @@ OSStatus OnNotify(AudioUnit unit, AURenderCallback proc, void *ref) {
     if (st == noErr) if (auto ctx = Track(unit)) EnsurePost(*ctx);
     return st;
 }
+OSStatus OnReset(AudioUnit unit, AudioUnitScope scope, AudioUnitElement bus) {
+    Trace(AudioEvent::AudioUnitReset);
+    auto st = AudioUnitReset(unit, scope, bus);
+    if (st == noErr && (scope == kAudioUnitScope_Global || bus == 0)) {
+        if (auto ctx = FindUnit(unit)) ctx->resetPending.store(true, std::memory_order_release);
+    }
+    return st;
+}
 OSStatus OnRender(AudioUnit unit, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *time,
                   UInt32 bus, UInt32 frames, AudioBufferList *data) CA_REALTIME_API {
     Trace(AudioEvent::AudioUnitRender);
     const auto route = RouteMonitor::ProcessingGeneration();
-    RenderFormat before{};
+    RenderFormat outBefore{}, inBefore{};
     uint64_t serial = 0;
-    if (route && bus == 0) VisitRenderUnit(unit, [&](Unit &ctx) {
-        serial = ctx.serial;
-        before = ctx.formats.Read(false, route);
-    });
+    if (route && bus == 0) {
+        const bool known = VisitRenderUnit(unit, [&](Unit &ctx) {
+            serial = ctx.serial;
+            outBefore = ctx.formats.Read(false, route);
+            inBefore = ctx.formats.Read(true, route);
+        });
+        if (!known && Terminal(unit)) {
+            if (auto ctx = Track(unit)) {
+                if (ctx->live.load() && !ctx->wrapped.load() && !ctx->notify.load()) {
+                    serial = ctx->serial;
+                    outBefore = ctx->formats.Read(false, route);
+                    inBefore = ctx->formats.Read(true, route);
+                }
+            }
+        }
+    }
     auto st = AudioUnitRender(unit, flags, time, bus, frames, data);
     if (st == noErr && serial) VisitRenderUnit(unit, [&](Unit &ctx) {
-        if (ctx.serial == serial) Process(ctx, before, flags, bus, frames, data);
+        if (ctx.serial == serial) {
+            const auto &chosen = SelectFormat(outBefore, inBefore, data, frames);
+            Process(ctx, chosen, flags, bus, frames, data);
+            Trace(AudioEvent::AudioUnitFallbackRender);
+        }
     });
     return st;
 }
@@ -268,6 +337,10 @@ OSStatus OnDispose(AudioComponentInstance instance) {
         std::lock_guard<std::mutex> lock(ctx->formatMutex);
         ctx->live.store(false);
     }
+    AudioUnitRemovePropertyListenerWithUserData(instance, kAudioUnitProperty_StreamFormat, FormatChanged, nullptr);
+    const bool hadNotify = ctx->notify.exchange(false);
+    if (hadNotify) AudioUnitRemoveRenderNotify(instance, Post, ctx.get());
+
     auto &r = Units();
     {
         std::lock_guard<std::mutex> lock(r.mutex);
@@ -279,6 +352,7 @@ OSStatus OnDispose(AudioComponentInstance instance) {
     }
     auto st = AudioComponentInstanceDispose(instance);
     if (st == noErr) {
+        if (ctx->refreshSource) dispatch_source_cancel(ctx->refreshSource);
         PipelineCoordinator::UnregisterStream(AudioPipelineKind::AudioUnit);
     } else {
         bool restored;
@@ -287,8 +361,15 @@ OSStatus OnDispose(AudioComponentInstance instance) {
             RegistryEdit edit;
             restored = r.units.emplace(instance, ctx).second;
         }
-        if (restored) { ctx->live.store(true); Refresh(*ctx); }
-        else PipelineCoordinator::UnregisterStream(AudioPipelineKind::AudioUnit);
+        if (restored) {
+            ctx->live.store(true);
+            AudioUnitAddPropertyListener(instance, kAudioUnitProperty_StreamFormat, FormatChanged, nullptr);
+            if (hadNotify) EnsurePost(*ctx);
+            Refresh(*ctx);
+        } else {
+            if (ctx->refreshSource) dispatch_source_cancel(ctx->refreshSource);
+            PipelineCoordinator::UnregisterStream(AudioPipelineKind::AudioUnit);
+        }
     }
     return st;
 }
@@ -304,10 +385,12 @@ void RefreshAudioUnitFormats() {
 void InstallAudioUnitHook() {
     (void)Units(); // Initialize the registry before any render import becomes visible.
     const AudioImport list[] = {
+        BindAudio("AudioComponentInstanceNew", &AudioComponentInstanceNew, &OnNew),
         BindAudio("AudioUnitSetProperty", &AudioUnitSetProperty, &OnSet),
         BindAudio("AudioUnitAddRenderNotify", &AudioUnitAddRenderNotify, &OnNotify),
         BindAudio("AudioUnitRender", &AudioUnitRender, &OnRender),
         BindAudio("AudioUnitInitialize", &AudioUnitInitialize, &OnInitialize),
+        BindAudio("AudioUnitReset", &AudioUnitReset, &OnReset),
         BindAudio("AUGraphSetNodeInputCallback", &AUGraphSetNodeInputCallback, &OnGraph),
         BindAudio("AudioComponentInstanceDispose", &AudioComponentInstanceDispose, &OnDispose)
     };

@@ -5,7 +5,9 @@
 #include "SymbolHook.h"
 
 #import <AudioToolbox/AudioToolbox.h>
+#include <algorithm>
 #include <cstring>
+#include <dispatch/dispatch.h>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -13,12 +15,15 @@
 
 namespace spatial {
 namespace {
+constexpr UInt32 kMaxBackupBytes = 4u * 1024u * 1024u;
+
 struct Queue {
     explicit Queue(AudioQueueRef q) : handle(q), backup(16384) {}
     AudioQueueRef handle;
     SpatialStreamProcessor dsp;
     PublishedFormats formats;
-    std::atomic<bool> live{true};
+    std::atomic<bool> live{true}, resetPending{false};
+    std::atomic<UInt32> pendingReserve{16384};
     std::mutex formatMutex;
     std::recursive_mutex processMutex;
     std::vector<uint8_t> backup;
@@ -67,10 +72,27 @@ void RegisterOutput(AudioQueueRef q, const AudioStreamBasicDescription *format) 
 }
 
 void Reserve(AudioQueueRef q, UInt32 bytes) {
+    if (bytes > kMaxBackupBytes) return;
     if (auto ctx = Find(q)) {
         std::lock_guard<std::recursive_mutex> lock(ctx->processMutex);
-        if (bytes > ctx->backup.size()) ctx->backup.resize(bytes);
+        if (bytes > ctx->backup.size()) {
+            ctx->backup.resize(bytes);
+            ctx->pendingReserve.store(bytes, std::memory_order_relaxed);
+        }
     }
+}
+void ScheduleReserve(const std::shared_ptr<Queue> &ctx, UInt32 needed) {
+    if (needed > kMaxBackupBytes) return;
+    UInt32 prev = ctx->pendingReserve.load(std::memory_order_relaxed);
+    while (needed > prev && !ctx->pendingReserve.compare_exchange_weak(prev, needed, std::memory_order_relaxed)) {}
+    if (needed <= prev) return;
+    std::weak_ptr<Queue> weak = ctx;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (auto owner = weak.lock()) {
+            std::lock_guard<std::recursive_mutex> lock(owner->processMutex);
+            if (owner->live.load() && needed > owner->backup.size()) owner->backup.resize(needed);
+        }
+    });
 }
 OSStatus OnAllocate(AudioQueueRef q, UInt32 bytes, AudioQueueBufferRef *out) {
     Trace(AudioEvent::AudioQueueAllocateBuffer);
@@ -99,14 +121,21 @@ OSStatus Enqueue(AudioQueueRef q, AudioQueueBufferRef b, UInt32 packets, Submit 
     const auto stamp = ctx->formats.Read(true, route);
     const auto fmt = stamp.pcm;
     const auto bytes = b->mAudioDataByteSize;
-    if (bytes > ctx->backup.size() || fmt.type == SampleType::Unsupported ||
-        (fmt.planar && fmt.channels != 1) || bytes % fmt.BytesPerFrame()) return submit();
+    if (bytes > ctx->backup.size()) {
+        Trace(AudioEvent::AudioQueueBufferOversized);
+        const UInt32 needed = std::min<UInt32>(std::max(bytes, b->mAudioDataBytesCapacity), kMaxBackupBytes);
+        if (needed > ctx->backup.size()) ScheduleReserve(ctx, needed);
+        return submit();
+    }
+    if (fmt.type == SampleType::Unsupported || (fmt.planar && fmt.channels != 1) || bytes % fmt.BytesPerFrame())
+        return submit();
     const auto frames = bytes / fmt.BytesPerFrame();
     AudioBufferList list{};
     list.mNumberBuffers = 1; list.mBuffers[0] = {fmt.channels, bytes, b->mAudioData};
     if (!fmt.Fits(&list, frames) || !ctx->formats.Current(stamp, RouteMonitor::ProcessingGeneration()) ||
         !PipelineCoordinator::TryAcquire(AudioPipelineKind::AudioQueue)) return submit();
 
+    if (ctx->resetPending.exchange(false, std::memory_order_acq_rel)) ctx->dsp.Reset();
     std::memcpy(ctx->backup.data(), b->mAudioData, bytes);
     ctx->dsp.ProcessAudioBufferList(&list, frames, fmt, route);
     auto st = submit();
@@ -175,6 +204,24 @@ OSStatus hooked_AudioQueueEnqueueBufferWithParameters(AudioQueueRef inAQ,
 }
 
 
+OSStatus OnQueueReset(AudioQueueRef q) {
+    Trace(AudioEvent::AudioQueueReset);
+    auto st = AudioQueueReset(q);
+    if (st == noErr) {
+        if (auto ctx = Find(q)) ctx->resetPending.store(true, std::memory_order_release);
+    }
+    return st;
+}
+
+OSStatus OnQueueStop(AudioQueueRef q, Boolean immediate) {
+    Trace(AudioEvent::AudioQueueStop);
+    auto st = AudioQueueStop(q, immediate);
+    if (st == noErr) {
+        if (auto ctx = Find(q)) ctx->resetPending.store(true, std::memory_order_release);
+    }
+    return st;
+}
+
 OSStatus OnDispose(AudioQueueRef q, Boolean immediate) {
     Trace(AudioEvent::AudioQueueDispose);
     auto ctx = Find(q);
@@ -183,6 +230,7 @@ OSStatus OnDispose(AudioQueueRef q, Boolean immediate) {
         std::lock_guard<std::mutex> lock(ctx->formatMutex);
         ctx->live.store(false);
     }
+    AudioQueueRemovePropertyListener(q, kAudioQueueProperty_StreamDescription, DescriptionChanged, nullptr);
     auto &r = Queues();
     {
         std::lock_guard<std::mutex> lock(r.mutex);
@@ -200,8 +248,13 @@ OSStatus OnDispose(AudioQueueRef q, Boolean immediate) {
             std::lock_guard<std::mutex> lock(r.mutex);
             restored = r.queues.emplace(q, ctx).second;
         }
-        if (restored) { ctx->live.store(true); Refresh(*ctx); }
-        else PipelineCoordinator::UnregisterStream(AudioPipelineKind::AudioQueue);
+        if (restored) {
+            ctx->live.store(true);
+            AudioQueueAddPropertyListener(q, kAudioQueueProperty_StreamDescription, DescriptionChanged, nullptr);
+            Refresh(*ctx);
+        } else {
+            PipelineCoordinator::UnregisterStream(AudioPipelineKind::AudioQueue);
+        }
     }
     return st;
 }
@@ -222,6 +275,8 @@ void InstallAudioQueueHook() {
         BindAudio("AudioQueueAllocateBufferWithPacketDescriptions", &AudioQueueAllocateBufferWithPacketDescriptions, &OnAllocatePackets),
         BindAudio("AudioQueueEnqueueBuffer", &AudioQueueEnqueueBuffer, &hooked_AudioQueueEnqueueBuffer),
         BindAudio("AudioQueueEnqueueBufferWithParameters", &AudioQueueEnqueueBufferWithParameters, &hooked_AudioQueueEnqueueBufferWithParameters),
+        BindAudio("AudioQueueReset", &AudioQueueReset, &OnQueueReset),
+        BindAudio("AudioQueueStop", &AudioQueueStop, &OnQueueStop),
         BindAudio("AudioQueueDispose", &AudioQueueDispose, &OnDispose)
     };
     SymbolHook::Register(list, sizeof(list) / sizeof(*list));
