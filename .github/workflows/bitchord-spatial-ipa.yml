@@ -1,0 +1,96 @@
+name: Build BitChord Spatial IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/bitchord-spatial-ipa.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+    steps:
+      - name: Check out BitChord iOS v1.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: maanya145/BitChord-iOS
+          ref: 390b05884987c018b2efffaef535a92d9f3d9999
+          path: app
+          persist-credentials: false
+
+      - name: Check out the Spatial and EQ sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: EKTRAzz/Apple-Audio-mod
+          ref: 535b5e0ce1dc0745ab9a8b416ace7c67443cc81f
+          path: mod
+          persist-credentials: false
+
+      - name: Test Matrix and Front PCM processing
+        working-directory: mod
+        run: make test
+
+      - name: Link the Matrix processor to the BitChord audio tap
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          target=BitChordKit/Sources/AppleAudioMod
+          mkdir -p "$target/include"
+          for source in Convolver.cpp Convolver.h EqualizerDSP.cpp EqualizerEngine.mm EqualizerEngine.h SpatialEngine.mm SpatialEngine.h PcmFormat.h EQUIOverlay.h EQUIOverlay.mm RouteMonitor.h RouteMonitor.mm AudioDiagnostics.h ir_data.h; do
+            cp "../mod/src/$source" "$target/"
+          done
+          cat > "$RUNNER_TEMP/bitchord-native.patch" <<'BITCHORD_NATIVE_PATCH'
+          diff --git a/BitChordKit/Package.swift b/BitChordKit/Package.swift
+          --- a/BitChordKit/Package.swift
+          +++ b/BitChordKit/Package.swift
+          @@ -40,7 +40,8 @@
+               ("AudioDSP", []),
+               ("AudioCache", [core, "StreamResolution"]),
+               ("PlaybackPolicy", [core]),
+          -    ("Playback", [core, "PlaybackQueue", "AudioDSP", "AudioCache", "PlaybackPolicy"]),
+          +    ("Playback", [core, "PlaybackQueue", "AudioDSP", "AudioCache", "PlaybackPolicy",
+          +                  .target(name: "AppleAudioMod", condition: .when(platforms: [.iOS]))]),
+               ("Automix", [core, "AudioDSP", "AutomixAnalyzer", onnxRuntime]),
+               ("Lyrics", [core]),
+               ("Downloads", [core]),
+          @@ -89,6 +90,10 @@
+               targets: modules.map { module in
+                   .target(name: module.name, dependencies: module.dependencies, resources: moduleResources[module.name])
+               } + [
+          +        .target(name: "AppleAudioMod", publicHeadersPath: "include",
+          +                cxxSettings: [.define("SPATIAL_MODE", to: "1"), .unsafeFlags(["-O3", "-fobjc-arc"])],
+          +                linkerSettings: [.linkedFramework("UIKit"), .linkedFramework("AVFoundation"),
+          +                                 .linkedFramework("QuartzCore")]),
+                   // The Automix native analyzer (native/analyzer/*.cpp, C++17, AGPLv3) behind a
+                   // plain C header, so Swift imports it without C++ interop on any dependent.
+                   // Always optimized, as the Android CMake build does: at -O0 every std::complex
+          diff --git a/BitChordKit/Sources/Playback/Engine/AudioPlayerEngine.swift b/BitChordKit/Sources/Playback/Engine/AudioPlayerEngine.swift
+          --- a/BitChordKit/Sources/Playback/Engine/AudioPlayerEngine.swift
+          +++ b/BitChordKit/Sources/Playback/Engine/AudioPlayerEngine.swift
+          @@ -1,4 +1,7 @@
+           import AVFoundation
+          +#if os(iOS)
+          +import AppleAudioMod
+          +#endif
+           import BitChordCore
+           import Observation
+           
+          @@ -269,6 +272,7 @@
+                   }
+                   #if os(iOS)
+                   if configuration.integratesWithSystem {
+          +            BCModStart()
+                       audioSession = AudioSessionController { [weak self] event in self?.handleAudioSessionEvent(event) }
+                   }
+                   #endif
+          diff --git a/BitChordKit/Sources/Playback/Audio/AudioTap.swift b/BitChordKit/Sources/Playback/Audio/AudioTap.swift
+          --- a/BitChordKit/Sources/Playback/Audio/AudioTap.swift
+          +++ b/BitChordKit/Sources/Playback/Audio/AudioTap.swift
+          @@ -1,4 +1,7 @@
