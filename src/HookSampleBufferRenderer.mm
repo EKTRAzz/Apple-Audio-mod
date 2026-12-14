@@ -443,7 +443,7 @@ private:
             kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
             &retainedBlock
         );
-        if (st != noErr || srcAbl.mNumberBuffers != (planar ? 2 : 1)) {
+        if (st != noErr || srcAbl.mNumberBuffers != (planar ? 2u : 1u)) {
             if (retainedBlock) CFRelease(retainedBlock);
             return nullptr;
         }

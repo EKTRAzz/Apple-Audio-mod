@@ -22,9 +22,14 @@ void UnregisterBridgeAudioUnit(AudioUnit unit);
 
 namespace {
 
+#ifndef CA_REALTIME_API
+#define CA_REALTIME_API
+#endif
+
 struct BridgeState {
     BridgeTimedQueue queue;
     std::unique_ptr<SpatialStreamProcessor> dsp;
+    std::atomic<bool> dspResetPending{false};
 
     std::mutex unitMutex;
     AudioUnit remoteIO = nullptr;
@@ -66,7 +71,7 @@ OSStatus BridgeRenderCallback(void *inRefCon,
                               const AudioTimeStamp *inTimeStamp,
                               UInt32 inBusNumber,
                               UInt32 inNumberFrames,
-                              AudioBufferList *ioData) {
+                              AudioBufferList *ioData) CA_REALTIME_API {
     (void)inRefCon;
     (void)inTimeStamp;
     (void)inBusNumber;
@@ -132,6 +137,10 @@ OSStatus BridgeRenderCallback(void *inRefCon,
                                 SpatialConfig::IsPipelineAllowed(static_cast<int>(AudioPipelineKind::SampleBufferRenderer));
     const bool allowProcess = RouteMonitor::IsRouteEligible() && allowBridgeDsp;
 
+    if (s.dsp && s.dspResetPending.exchange(false, std::memory_order_acq_rel)) {
+        s.dsp->Reset();
+    }
+
     if (s.dsp && s.dsp->NeedsProcessing(allowProcess)) {
         ScopedDspGuard guard;
         if (guard.entered && PipelineCoordinator::TryAcquire(AudioPipelineKind::AudioUnitBridge)) {
@@ -180,9 +189,7 @@ bool EnsureAudioUnitLocked(BridgeState &s, double desiredSr) {
                 State().remoteIO = nullptr;
                 PipelineCoordinator::UnregisterStream(AudioPipelineKind::AudioUnitBridge);
             }
-            if (State().dsp) {
-                State().dsp->Reset();
-            }
+            State().dspResetPending.store(true, std::memory_order_release);
             State().initialized = false;
             State().running.store(false, std::memory_order_release);
         }];
@@ -269,7 +276,7 @@ void AudioUnitBridge::SetSynchronizerTimebase(CMTimebaseRef timebase) {
     if (s.timebase) {
         CFRelease(s.timebase);
     }
-    s.timebase = static_cast<CMTimebaseRef>(CFRetain(timebase));
+    s.timebase = static_cast<CMTimebaseRef>(const_cast<void *>(CFRetain(timebase)));
 }
 
 void AudioUnitBridge::ClearSynchronizerTimebase(CMTimebaseRef expectedTimebase) {
@@ -310,13 +317,13 @@ void AudioUnitBridge::PushAudio(double startPtsSec,
 void AudioUnitBridge::FlushAll() {
     BridgeState &s = State();
     s.queue.FlushAll();
-    if (s.dsp) s.dsp->Reset();
+    s.dspResetPending.store(true, std::memory_order_release);
 }
 
 void AudioUnitBridge::FlushFromTime(double fromPtsSec) {
     BridgeState &s = State();
     s.queue.FlushFromTime(fromPtsSec);
-    if (s.dsp) s.dsp->Reset();
+    s.dspResetPending.store(true, std::memory_order_release);
 }
 
 void AudioUnitBridge::Stop() {
