@@ -26,8 +26,11 @@ std::mutex &ProtectMutex() {
 void *AudioLookup(void *handle, const char *name) {
     // These pseudo-handles use the caller's return address, and null names must
     // pass straight through to dlsym without calling std::strcmp.
-    if (!name || handle == RTLD_NEXT || handle == RTLD_SELF) {
+    if (handle == RTLD_NEXT || handle == RTLD_SELF) {
         [[clang::musttail]] return dlsym(handle, name);
+    }
+    if (!name) {
+        return dlsym(handle, name);
     }
     for (size_t i = 0; i < importCount; ++i) {
         const auto &entry = imports[i];
@@ -36,7 +39,7 @@ void *AudioLookup(void *handle, const char *name) {
             return address == entry.system ? entry.wrapper : address;
         }
     }
-    [[clang::musttail]] return dlsym(handle, name);
+    return dlsym(handle, name);
 }
 
 bool Inside(uint64_t offset, uint64_t length, uint64_t limit) {
@@ -114,39 +117,47 @@ bool ReplaceImport(void **slot, void *observed, void *replacement) {
     if (object != MACH_PORT_NULL) mach_port_deallocate(task, object);
     if (status != KERN_SUCCESS || address < region || !Inside(address - region, sizeof(*slot), size) ||
         (info.protection & VM_PROT_EXECUTE) || !(info.max_protection & VM_PROT_WRITE)) return false;
-    const auto page = address & ~(static_cast<vm_address_t>(vm_page_size) - 1);
+
     const bool reopen = !(info.protection & VM_PROT_WRITE);
-    if (reopen && vm_protect(task, page, vm_page_size, false, info.protection | VM_PROT_WRITE) != KERN_SUCCESS)
+    if (!reopen) {
+        return __atomic_compare_exchange_n(slot, &observed, replacement, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+
+    const auto page = address & ~(static_cast<vm_address_t>(vm_page_size) - 1);
+    if (vm_protect(task, page, vm_page_size, false, info.protection | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS)
         return false;
-    bool changed = __atomic_compare_exchange_n(slot, &observed, replacement, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-    if (reopen) vm_protect(task, page, vm_page_size, false, info.protection);
+
+    bool changed = false;
+    if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == observed) {
+        changed = (vm_write(task,
+                            address,
+                            reinterpret_cast<vm_offset_t>(&replacement),
+                            static_cast<mach_msg_type_number_t>(sizeof(replacement))) == KERN_SUCCESS);
+    }
+    vm_protect(task, page, vm_page_size, false, info.protection);
     return changed;
 }
 
 void ImageAdded(const mach_header *mh, intptr_t slide) {
     Trace(AudioEvent::ImageVisited);
-    if (mh == ownHeader || mh->magic != MH_MAGIC_64) return;
+    // Skip our own dylib and dyld shared-cache system images (sealed/TPRO on modern Apple Silicon).
+    if (!mh || mh == ownHeader || mh->magic != MH_MAGIC_64 || (mh->flags & MH_DYLIB_IN_CACHE) != 0) return;
     Image img{reinterpret_cast<const mach_header_64 *>(mh), slide};
-    // Shared-cache fixups are already bound. Its optimized LINKEDIT tables need
-    // not be mapped per image, so never consult them for a classic lazy stub.
-    const bool cached = (mh->flags & MH_DYLIB_IN_CACHE) != 0;
-    if (!cached) {
-        img.Commands([&](const load_command *cmd) {
-            if (cmd->cmd == LC_SYMTAB && cmd->cmdsize >= sizeof(symtab_command))
-                img.symbols = reinterpret_cast<const symtab_command *>(cmd);
-            if (cmd->cmd == LC_DYSYMTAB && cmd->cmdsize >= sizeof(dysymtab_command))
-                img.dynamic = reinterpret_cast<const dysymtab_command *>(cmd);
-            if (cmd->cmd == LC_SEGMENT_64 && cmd->cmdsize >= sizeof(segment_command_64)) {
-                auto seg = reinterpret_cast<const segment_command_64 *>(cmd);
-                if (std::strncmp(seg->segname, "__LINKEDIT", 16) == 0) img.linkedit = seg;
-            }
-        });
-        img.Sections([&](const segment_command_64 &seg, const section_64 &s) {
-            if ((seg.initprot & VM_PROT_EXECUTE) && std::strncmp(s.sectname, "__stub_helper", 16) == 0) {
-                img.helper = slide + s.addr; img.helperSize = s.size;
-            }
-        });
-    }
+    img.Commands([&](const load_command *cmd) {
+        if (cmd->cmd == LC_SYMTAB && cmd->cmdsize >= sizeof(symtab_command))
+            img.symbols = reinterpret_cast<const symtab_command *>(cmd);
+        if (cmd->cmd == LC_DYSYMTAB && cmd->cmdsize >= sizeof(dysymtab_command))
+            img.dynamic = reinterpret_cast<const dysymtab_command *>(cmd);
+        if (cmd->cmd == LC_SEGMENT_64 && cmd->cmdsize >= sizeof(segment_command_64)) {
+            auto seg = reinterpret_cast<const segment_command_64 *>(cmd);
+            if (std::strncmp(seg->segname, "__LINKEDIT", 16) == 0) img.linkedit = seg;
+        }
+    });
+    img.Sections([&](const segment_command_64 &seg, const section_64 &s) {
+        if ((seg.initprot & VM_PROT_EXECUTE) && std::strncmp(s.sectname, "__stub_helper", 16) == 0) {
+            img.helper = slide + s.addr; img.helperSize = s.size;
+        }
+    });
     img.Sections([&](const segment_command_64 &seg, const section_64 &s) {
         const auto type = s.flags & SECTION_TYPE;
         if (type != S_NON_LAZY_SYMBOL_POINTERS && type != S_LAZY_SYMBOL_POINTERS) return;
@@ -163,7 +174,6 @@ void ImageAdded(const mach_header *mh, intptr_t slide) {
             for (size_t k = 0; k < importCount; ++k) {
                 const auto &entry = imports[k];
                 if (entry.system != value && (!lazy || std::strcmp(lazy, entry.name))) continue;
-                if (cached && entry.wrapper == reinterpret_cast<void *>(&AudioLookup)) break;
                 const bool changed = ReplaceImport(slots + j, value, entry.wrapper);
                 Trace(changed ? AudioEvent::ImportRebound : AudioEvent::ImportReadOnly);
                 break;
