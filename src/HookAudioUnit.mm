@@ -450,7 +450,7 @@ void InstallAudioUnitHook() {
         BindAudio("AudioComponentInstanceNew", &AudioComponentInstanceNew, &OnNew),
         BindAudio("AudioUnitSetProperty", &AudioUnitSetProperty, &OnSet),
         BindAudio("AudioUnitAddRenderNotify", &AudioUnitAddRenderNotify, &OnNotify),
-        BindAudio("AudioUnitRender", &AudioUnitRender, &OnRender),
+        BindAudio<decltype(&AudioUnitRender)>("AudioUnitRender", &AudioUnitRender, &OnRender),
         BindAudio("AudioUnitInitialize", &AudioUnitInitialize, &OnInitialize),
         BindAudio("AudioUnitReset", &AudioUnitReset, &OnReset),
         BindAudio("AUGraphSetNodeInputCallback", &AUGraphSetNodeInputCallback, &OnGraph),
