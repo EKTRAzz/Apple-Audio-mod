@@ -24,8 +24,14 @@ NSString * const kKeyButtonVisible      = @"com.spatialaudiomultihook.buttonVisi
 NSString * const kKeyButtonEdge         = @"com.spatialaudiomultihook.buttonEdge";
 NSString * const kKeyButtonNormY        = @"com.spatialaudiomultihook.buttonNormalizedY";
 
+#ifndef SPATIAL_HEADROOM_DB
+#define SPATIAL_HEADROOM_DB (-2.5f)
+#endif
+
 constexpr float kDefaultMix    = 1.0f;
-constexpr float kDefaultGainDb = -2.5f;
+constexpr float kDefaultGainDb = (static_cast<float>(SPATIAL_HEADROOM_DB) < -6.0f)
+    ? -6.0f
+    : ((static_cast<float>(SPATIAL_HEADROOM_DB) > 4.0f) ? 4.0f : static_cast<float>(SPATIAL_HEADROOM_DB));
 constexpr float kDefaultWidth  = 1.0f;
 
 std::atomic<bool>  gEnabled{true};

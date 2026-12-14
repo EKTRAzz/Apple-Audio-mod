@@ -29,6 +29,15 @@ template<class T> T Encode(float value) {
 
 } // namespace
 
+SpatialDspParams CurrentDspParamsFromConfig() {
+    SpatialDspParams p{};
+    p.mode = SpatialConfig::CurrentMode();
+    p.mix = SpatialConfig::SpatialMix();
+    p.outputGainDb = SpatialConfig::OutputGainDb();
+    p.width = SpatialConfig::SpatialWidth();
+    return p;
+}
+
 void SpatialStreamProcessor::Reset() {
     convolver_.Reset();
     eq_.Reset();
@@ -36,8 +45,25 @@ void SpatialStreamProcessor::Reset() {
     spatialActive_ = eqActive_ = false;
 }
 
+bool SpatialStreamProcessor::NeedsProcessing(bool allowProcess) {
+    const bool anyEnabled = allowProcess && (SpatialConfig::IsEnabled() || EQSettingsStore::IsEQEnabled());
+    if (!anyEnabled) {
+        if (spatialActive_ || eqActive_) {
+            Reset();
+        }
+        return false;
+    }
+    return true;
+}
+
 template<class T>
-void SpatialStreamProcessor::Process(T *first, T *second, uint32_t frames, PcmFormat fmt, uint64_t route) {
+void SpatialStreamProcessor::Process(T *first,
+                                     T *second,
+                                     uint32_t frames,
+                                     PcmFormat fmt,
+                                     uint64_t route,
+                                     bool allowProcess,
+                                     const SpatialDspParams &params) {
     if (!first || !frames || !(fmt.rate >= 8000 && fmt.rate <= 192000)) return;
     if (!(fmt == lastFormat_) || route != lastRoute_) {
         Reset();
@@ -45,9 +71,9 @@ void SpatialStreamProcessor::Process(T *first, T *second, uint32_t frames, PcmFo
         lastRoute_ = route;
     }
     const bool at44100 = std::fabs(fmt.rate - 44100) <= 100;
-    const bool spatial = fmt.channels == 2 && (at44100 || std::fabs(fmt.rate - 48000) <= 100)
-                         && EQSettingsStore::IsSpatialEnabled();
-    const bool eq = EQSettingsStore::IsEQEnabled();
+    const bool spatial = allowProcess && fmt.channels == 2 && (at44100 || std::fabs(fmt.rate - 48000) <= 100)
+                         && SpatialConfig::IsEnabled();
+    const bool eq = allowProcess && EQSettingsStore::IsEQEnabled();
     if (!spatial && spatialActive_) convolver_.Reset();
     if (!eq && eqActive_) eq_.Reset();
     spatialActive_ = spatial;
@@ -64,7 +90,7 @@ void SpatialStreamProcessor::Process(T *first, T *second, uint32_t frames, PcmFo
             left[i] = Decode(first[i * stride]);
             if (other) right[i] = Decode(other[i * stride]);
         }
-        if (spatial) convolver_.Process(left, right, count, at44100);
+        if (spatial) convolver_.Process(left, right, count, at44100, params);
         if (eq) eq_.Process(left, other ? right : nullptr, count, fmt.rate);
         for (uint32_t i = 0; i < count; ++i) {
             first[i * stride] = Encode<T>(left[i]);
@@ -81,12 +107,13 @@ void SpatialStreamProcessor::ProcessAudioBufferList(AudioBufferList *data, uint3
         if (lastFormat_.type != SampleType::Unsupported) Reset();
         return;
     }
+    const SpatialDspParams params = CurrentDspParamsFromConfig();
     void *left = data->mBuffers[0].mData;
     void *right = fmt.planar && fmt.channels == 2 ? data->mBuffers[1].mData : nullptr;
     switch (fmt.type) {
-        case SampleType::Float32: Process(static_cast<float *>(left), static_cast<float *>(right), frames, fmt, route); break;
-        case SampleType::Int16: Process(static_cast<int16_t *>(left), static_cast<int16_t *>(right), frames, fmt, route); break;
-        case SampleType::Int32: Process(static_cast<int32_t *>(left), static_cast<int32_t *>(right), frames, fmt, route); break;
+        case SampleType::Float32: Process(static_cast<float *>(left), static_cast<float *>(right), frames, fmt, route, true, params); break;
+        case SampleType::Int16: Process(static_cast<int16_t *>(left), static_cast<int16_t *>(right), frames, fmt, route, true, params); break;
+        case SampleType::Int32: Process(static_cast<int32_t *>(left), static_cast<int32_t *>(right), frames, fmt, route, true, params); break;
         case SampleType::Unsupported: break;
     }
 }
@@ -95,16 +122,47 @@ void SpatialStreamProcessor::ProcessAudioBufferList(AudioBufferList *data, uint3
     ProcessAudioBufferList(data, frames, PcmFormat::From(asbd), 0);
 }
 
+void SpatialStreamProcessor::ProcessAudioBufferList(AudioBufferList *data,
+                                                    uint32_t frames,
+                                                    const AudioStreamBasicDescription &asbd,
+                                                    bool allowProcess,
+                                                    const SpatialDspParams &params) {
+    const PcmFormat fmt = PcmFormat::From(asbd);
+    if (!fmt.Fits(data, frames)) {
+        if (lastFormat_.type != SampleType::Unsupported) Reset();
+        return;
+    }
+    void *left = data->mBuffers[0].mData;
+    void *right = fmt.planar && fmt.channels == 2 ? data->mBuffers[1].mData : nullptr;
+    switch (fmt.type) {
+        case SampleType::Float32: Process(static_cast<float *>(left), static_cast<float *>(right), frames, fmt, 0, allowProcess, params); break;
+        case SampleType::Int16: Process(static_cast<int16_t *>(left), static_cast<int16_t *>(right), frames, fmt, 0, allowProcess, params); break;
+        case SampleType::Int32: Process(static_cast<int32_t *>(left), static_cast<int32_t *>(right), frames, fmt, 0, allowProcess, params); break;
+        case SampleType::Unsupported: break;
+    }
+}
+
 void SpatialStreamProcessor::ProcessNonInterleavedFloat32(float *l, float *r, uint32_t frames, double rate) {
-    if (r) Process(l, r, frames, {static_cast<float>(rate), SampleType::Float32, 2, 1, 0}, 0);
+    ProcessNonInterleavedFloat32(l, r, frames, rate, true, CurrentDspParamsFromConfig());
+}
+
+void SpatialStreamProcessor::ProcessNonInterleavedFloat32(float *l,
+                                                          float *r,
+                                                          uint32_t frames,
+                                                          double rate,
+                                                          bool allowProcess,
+                                                          const SpatialDspParams &params) {
+    if (r) {
+        Process(l, r, frames, {static_cast<float>(rate), SampleType::Float32, 2, 1, 0}, 0, allowProcess, params);
+    }
 }
 
 void SpatialStreamProcessor::ProcessInterleavedFloat32(float *data, uint32_t frames, double rate) {
-    Process(data, static_cast<float *>(nullptr), frames, {static_cast<float>(rate), SampleType::Float32, 2, 0, 0}, 0);
+    Process(data, static_cast<float *>(nullptr), frames, {static_cast<float>(rate), SampleType::Float32, 2, 0, 0}, 0, true, CurrentDspParamsFromConfig());
 }
 
 void SpatialStreamProcessor::ProcessInterleavedInt16(int16_t *data, uint32_t frames, double rate) {
-    Process(data, static_cast<int16_t *>(nullptr), frames, {static_cast<float>(rate), SampleType::Int16, 2, 0, 0}, 0);
+    Process(data, static_cast<int16_t *>(nullptr), frames, {static_cast<float>(rate), SampleType::Int16, 2, 0, 0}, 0, true, CurrentDspParamsFromConfig());
 }
 
 } // namespace spatial

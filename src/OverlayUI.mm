@@ -1,4 +1,5 @@
 #include "OverlayUI.h"
+#include "EqualizerEngine.h"
 #include "PipelineCoordinator.h"
 #include "RouteMonitor.h"
 #include "SpatialConfig.h"
@@ -55,6 +56,153 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 }
 @end
 
+// Custom vertical 10-band EQ fader with 0 dB center-fill, magnetic zero snap, and double-tap reset.
+@interface SpatialEQVerticalSlider : UIControl
+@property (nonatomic, assign) float value;
+@property (nonatomic, copy) void (^onValueChanged)(float value);
+@end
+
+@implementation SpatialEQVerticalSlider {
+    UIView *_trackView;
+    UIView *_zeroTickView;
+    UIView *_fillView;
+    UIView *_thumbView;
+    UISelectionFeedbackGenerator *_haptic;
+    BOOL _wasNearZero;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.exclusiveTouch = YES;
+        _value = 0.0f;
+        _wasNearZero = YES;
+        _haptic = [[UISelectionFeedbackGenerator alloc] init];
+
+        _trackView = [[UIView alloc] init];
+        _trackView.backgroundColor = [UIColor tertiarySystemFillColor];
+        _trackView.layer.cornerRadius = 2.0;
+        _trackView.userInteractionEnabled = NO;
+        [self addSubview:_trackView];
+
+        _zeroTickView = [[UIView alloc] init];
+        _zeroTickView.backgroundColor = [UIColor separatorColor];
+        _zeroTickView.layer.cornerRadius = 0.75;
+        _zeroTickView.userInteractionEnabled = NO;
+        [self addSubview:_zeroTickView];
+
+        _fillView = [[UIView alloc] init];
+        _fillView.backgroundColor = [UIColor systemGreenColor];
+        _fillView.layer.cornerRadius = 2.0;
+        _fillView.userInteractionEnabled = NO;
+        [self addSubview:_fillView];
+
+        _thumbView = [[UIView alloc] init];
+        _thumbView.backgroundColor = [UIColor whiteColor];
+        _thumbView.layer.cornerRadius = 7.5;
+        _thumbView.layer.shadowColor = [UIColor blackColor].CGColor;
+        _thumbView.layer.shadowOpacity = 0.30f;
+        _thumbView.layer.shadowRadius = 2.5;
+        _thumbView.layer.shadowOffset = CGSizeMake(0.0, 1.0);
+        _thumbView.userInteractionEnabled = NO;
+        [self addSubview:_thumbView];
+
+        UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleDoubleTap:)];
+        doubleTap.numberOfTapsRequired = 2;
+        [self addGestureRecognizer:doubleTap];
+    }
+    return self;
+}
+
+- (void)handleDoubleTap:(UITapGestureRecognizer *)tap {
+    if (tap.state != UIGestureRecognizerStateEnded) return;
+    [self setValue:0.0f];
+    [_haptic selectionChanged];
+    if (self.onValueChanged) {
+        self.onValueChanged(0.0f);
+    }
+    [self sendActionsForControlEvents:UIControlEventValueChanged];
+}
+
+- (void)setValue:(float)value {
+    float clamped = std::max(spatial::kEQMinGainDb, std::min(spatial::kEQMaxGainDb, value));
+    if (std::fabs(_value - clamped) > 0.001f) {
+        _value = clamped;
+        [self setNeedsLayout];
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    const CGFloat w = CGRectGetWidth(self.bounds);
+    const CGFloat h = CGRectGetHeight(self.bounds);
+    const CGFloat padY = 9.0;
+    const CGFloat usableH = std::max(static_cast<CGFloat>(1.0), h - padY * 2.0);
+    const CGFloat centerX = w * 0.5;
+    const CGFloat centerY = padY + usableH * 0.5;
+
+    _trackView.frame = CGRectMake(centerX - 2.0, padY, 4.0, usableH);
+    _zeroTickView.frame = CGRectMake(centerX - 5.5, centerY - 0.75, 11.0, 1.5);
+
+    const float range = spatial::kEQMaxGainDb - spatial::kEQMinGainDb;
+    const float norm = (spatial::kEQMaxGainDb - _value) / range;
+    const CGFloat thumbY = padY + usableH * static_cast<CGFloat>(norm);
+
+    const CGFloat fillTop = std::min(centerY, thumbY);
+    const CGFloat fillHeight = std::fabs(thumbY - centerY);
+    _fillView.frame = CGRectMake(centerX - 2.0, fillTop, 4.0, fillHeight);
+    _fillView.backgroundColor = (_value >= 0.0f) ? [UIColor systemGreenColor] : [UIColor systemBlueColor];
+
+    _thumbView.frame = CGRectMake(centerX - 7.5, thumbY - 7.5, 15.0, 15.0);
+}
+
+- (void)updateValueFromPoint:(CGPoint)pt {
+    const CGFloat h = CGRectGetHeight(self.bounds);
+    const CGFloat padY = 9.0;
+    const CGFloat usableH = std::max(static_cast<CGFloat>(1.0), h - padY * 2.0);
+
+    CGFloat ratio = (pt.y - padY) / usableH;
+    ratio = std::max(static_cast<CGFloat>(0.0), std::min(static_cast<CGFloat>(1.0), ratio));
+
+    const float range = spatial::kEQMaxGainDb - spatial::kEQMinGainDb;
+    float raw = spatial::kEQMaxGainDb - static_cast<float>(ratio) * range;
+
+    BOOL nearZero = (std::fabs(raw) < 0.35f);
+    if (nearZero) {
+        raw = 0.0f;
+        if (!_wasNearZero) {
+            [_haptic selectionChanged];
+        }
+    }
+    _wasNearZero = nearZero;
+
+    float snapped = std::round(raw * 10.0f) / 10.0f;
+    if (std::fabs(snapped - _value) > 0.001f) {
+        _value = snapped;
+        [self setNeedsLayout];
+        if (self.onValueChanged) {
+            self.onValueChanged(_value);
+        }
+        [self sendActionsForControlEvents:UIControlEventValueChanged];
+    }
+}
+
+- (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    (void)event;
+    [_haptic prepare];
+    [self updateValueFromPoint:[touch locationInView:self]];
+    return YES;
+}
+
+- (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    (void)event;
+    [self updateValueFromPoint:[touch locationInView:self]];
+    return YES;
+}
+
+@end
+
 @interface SpatialOverlayController : UIViewController <UIDocumentPickerDelegate>
 
 // Floating button views
@@ -68,10 +216,24 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 @property (nonatomic, strong) UIVisualEffectView *panelCardBlurView;
 @property (nonatomic, strong) SpatialPanelBackdropDelegate *backdropDelegate;
 
-// Header & enable switch
+// Header, tabs & enable switches
 @property (nonatomic, strong) UILabel *headerBadgeLabel;
 @property (nonatomic, strong) UIView *headerBadgeContainer;
+@property (nonatomic, strong) UISegmentedControl *panelTabControl;
+@property (nonatomic, strong) UIStackView *spatialTabStack;
+@property (nonatomic, strong) UIStackView *eqTabStack;
 @property (nonatomic, strong) UISwitch *enableSwitch;
+@property (nonatomic, strong) UISwitch *eqEnableSwitch;
+
+// 10-Band EQ controls
+@property (nonatomic, strong) NSArray<UIButton *> *eqPresetButtons;
+@property (nonatomic, strong) UIButton *eqCustomPresetButton;
+@property (nonatomic, strong) UISlider *eqPreampSlider;
+@property (nonatomic, strong) UILabel *eqPreampValueLabel;
+@property (nonatomic, strong) UIButton *eqAutoPreampButton;
+@property (nonatomic, strong) NSArray<SpatialEQVerticalSlider *> *eqBandSliders;
+@property (nonatomic, strong) NSArray<UILabel *> *eqBandValueLabels;
+@property (nonatomic, strong) UIButton *floatingVisibilityButton;
 
 // HRIR Profile & Mode
 @property (nonatomic, strong) UISegmentedControl *hrirSegmentedControl;
@@ -335,6 +497,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     scrollView.translatesAutoresizingMaskIntoConstraints = NO;
     scrollView.showsVerticalScrollIndicator = YES;
     scrollView.alwaysBounceVertical = NO;
+    scrollView.delaysContentTouches = NO;
+    scrollView.canCancelContentTouches = NO;
     [blurView.contentView addSubview:scrollView];
 
     UIStackView *rootStack = [[UIStackView alloc] init];
@@ -365,7 +529,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     ]];
 
     UILabel *titleLabel = [[UILabel alloc] init];
-    titleLabel.text = @"Spatial Audio";
+    titleLabel.text = @"Spatial & EQ";
     titleLabel.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightBold];
     titleLabel.textColor = [UIColor labelColor];
 
@@ -424,6 +588,17 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     [divider.heightAnchor constraintEqualToConstant:0.5].active = YES;
     [rootStack addArrangedSubview:divider];
 
+    // Panel tab switcher (Spatial | 10-Band EQ)
+    UISegmentedControl *tabCtrl = [[UISegmentedControl alloc] initWithItems:@[@"Spatial", @"10-Band EQ"]];
+    tabCtrl.selectedSegmentIndex = 0;
+    [tabCtrl addTarget:self action:@selector(onPanelTabChanged:) forControlEvents:UIControlEventValueChanged];
+    [rootStack addArrangedSubview:tabCtrl];
+
+    UIStackView *spatialStack = [[UIStackView alloc] init];
+    spatialStack.axis = UILayoutConstraintAxisVertical;
+    spatialStack.spacing = 12.0;
+    [rootStack addArrangedSubview:spatialStack];
+
     // 2. Enable Spatial Audio toggle row
     UILabel *enableLabel = [[UILabel alloc] init];
     enableLabel.text = @"Enable Spatial Audio";
@@ -438,7 +613,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     enableRow.axis = UILayoutConstraintAxisHorizontal;
     enableRow.alignment = UIStackViewAlignmentCenter;
     enableRow.spacing = 10.0;
-    [rootStack addArrangedSubview:enableRow];
+    [spatialStack addArrangedSubview:enableRow];
 
     // 3. HRIR Profile & Mode Card
     UIStackView *hrirStack = nil;
@@ -485,7 +660,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     modeDesc.numberOfLines = 2;
     [hrirStack addArrangedSubview:modeDesc];
 
-    [rootStack addArrangedSubview:hrirBox];
+    [spatialStack addArrangedSubview:hrirBox];
 
     // 4. DSP Tuning Card (3 sliders + Reset)
     UIStackView *tuningStack = nil;
@@ -527,7 +702,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                                                        sliderOut:&widthSl
                                                    valueLabelOut:&widthLbl]];
 
-    [rootStack addArrangedSubview:tuningBox];
+    [spatialStack addArrangedSubview:tuningBox];
 
     // 5. Audio Hook / Pipeline Selector Card
     UIStackView *hookStack = nil;
@@ -581,7 +756,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         [customPipes addArrangedSubview:pRow];
     }
     [hookStack addArrangedSubview:customPipes];
-    [rootStack addArrangedSubview:hookBox];
+    [spatialStack addArrangedSubview:hookBox];
 
     // 6. Live Status box
     UIStackView *statusStack = nil;
@@ -602,21 +777,202 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     [statusStack addArrangedSubview:[self makeStatusRowWithTitle:@"Pipeline" valueLabelOut:&pipeVal]];
     [statusStack addArrangedSubview:[self makeStatusRowWithTitle:@"Sample Rate" valueLabelOut:&srVal]];
     srVal.font = [UIFont monospacedDigitSystemFontOfSize:12.5 weight:UIFontWeightMedium];
-    [rootStack addArrangedSubview:statusBox];
+    [spatialStack addArrangedSubview:statusBox];
 
-    // 7. Footer: Hide button & tip
+    // 6b. 10-Band EQ Tab Stack
+    UIStackView *eqStack = [[UIStackView alloc] init];
+    eqStack.axis = UILayoutConstraintAxisVertical;
+    eqStack.spacing = 12.0;
+    eqStack.hidden = YES;
+
+    UILabel *eqEnableLabel = [[UILabel alloc] init];
+    eqEnableLabel.text = @"Enable 10-Band EQ";
+    eqEnableLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
+    eqEnableLabel.textColor = [UIColor labelColor];
+
+    UISwitch *eqSw = [[UISwitch alloc] init];
+    eqSw.onTintColor = [UIColor systemGreenColor];
+    [eqSw addTarget:self action:@selector(onEQEnableSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+
+    UIStackView *eqEnableRow = [[UIStackView alloc] initWithArrangedSubviews:@[eqEnableLabel, eqSw]];
+    eqEnableRow.axis = UILayoutConstraintAxisHorizontal;
+    eqEnableRow.alignment = UIStackViewAlignmentCenter;
+    eqEnableRow.spacing = 10.0;
+    [eqStack addArrangedSubview:eqEnableRow];
+
+    // EQ Presets Card
+    UIStackView *presetCardStack = nil;
+    UIView *presetCard = [self makeSectionCardWithStack:&presetCardStack spacing:8.0];
+
+    UILabel *presetHeader = [[UILabel alloc] init];
+    presetHeader.text = @"EQ PRESETS";
+    presetHeader.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
+    presetHeader.textColor = [UIColor secondaryLabelColor];
+    [presetCardStack addArrangedSubview:presetHeader];
+
+    UIScrollView *presetScroll = [[UIScrollView alloc] init];
+    presetScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    presetScroll.showsHorizontalScrollIndicator = NO;
+    presetScroll.alwaysBounceHorizontal = YES;
+    [presetScroll.heightAnchor constraintEqualToConstant:30.0].active = YES;
+
+    UIStackView *presetRow = [[UIStackView alloc] init];
+    presetRow.translatesAutoresizingMaskIntoConstraints = NO;
+    presetRow.axis = UILayoutConstraintAxisHorizontal;
+    presetRow.spacing = 6.0;
+    [presetScroll addSubview:presetRow];
+    [NSLayoutConstraint activateConstraints:@[
+        [presetRow.topAnchor constraintEqualToAnchor:presetScroll.contentLayoutGuide.topAnchor],
+        [presetRow.bottomAnchor constraintEqualToAnchor:presetScroll.contentLayoutGuide.bottomAnchor],
+        [presetRow.leadingAnchor constraintEqualToAnchor:presetScroll.contentLayoutGuide.leadingAnchor],
+        [presetRow.trailingAnchor constraintEqualToAnchor:presetScroll.contentLayoutGuide.trailingAnchor],
+        [presetRow.heightAnchor constraintEqualToAnchor:presetScroll.frameLayoutGuide.heightAnchor],
+    ]];
+
+    const int presetCount = spatial::GetEQPresetCount();
+    const spatial::EQPreset *presets = spatial::GetEQPresets();
+    NSMutableArray<UIButton *> *presetBtns = [NSMutableArray arrayWithCapacity:static_cast<NSUInteger>(presetCount)];
+    for (int i = 0; i < presetCount; ++i) {
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        btn.tag = i;
+        btn.layer.cornerRadius = 14.0;
+        btn.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+        btn.contentEdgeInsets = UIEdgeInsetsMake(4.0, 11.0, 4.0, 11.0);
+        [btn setTitle:[NSString stringWithUTF8String:presets[i].name] forState:UIControlStateNormal];
+        [btn addTarget:self action:@selector(onEQPresetTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [presetRow addArrangedSubview:btn];
+        [presetBtns addObject:btn];
+    }
+
+    UIButton *customPresetBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    customPresetBtn.userInteractionEnabled = NO;
+    customPresetBtn.layer.cornerRadius = 14.0;
+    customPresetBtn.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    customPresetBtn.contentEdgeInsets = UIEdgeInsetsMake(4.0, 11.0, 4.0, 11.0);
+    [customPresetBtn setTitle:@"Custom" forState:UIControlStateNormal];
+    [presetRow addArrangedSubview:customPresetBtn];
+
+    [presetCardStack addArrangedSubview:presetScroll];
+    [eqStack addArrangedSubview:presetCard];
+
+    // Preamp Card
+    UIStackView *preampCardStack = nil;
+    UIView *preampCard = [self makeSectionCardWithStack:&preampCardStack spacing:6.0];
+
+    UILabel *preampTitle = [[UILabel alloc] init];
+    preampTitle.text = @"PREAMP";
+    preampTitle.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
+    preampTitle.textColor = [UIColor secondaryLabelColor];
+
+    UILabel *preampValLbl = [[UILabel alloc] init];
+    preampValLbl.font = [UIFont monospacedDigitSystemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    preampValLbl.textColor = [UIColor labelColor];
+
+    UIButton *autoPreampBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    autoPreampBtn.layer.cornerRadius = 8.0;
+    autoPreampBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    autoPreampBtn.contentEdgeInsets = UIEdgeInsetsMake(4.0, 9.0, 4.0, 9.0);
+    [autoPreampBtn setTitle:@"Auto" forState:UIControlStateNormal];
+    [autoPreampBtn addTarget:self action:@selector(onEQAutoPreampTapped:) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *flatBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    flatBtn.backgroundColor = [UIColor tertiarySystemFillColor];
+    flatBtn.layer.cornerRadius = 8.0;
+    flatBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    flatBtn.contentEdgeInsets = UIEdgeInsetsMake(4.0, 9.0, 4.0, 9.0);
+    [flatBtn setTitle:@"Flat" forState:UIControlStateNormal];
+    [flatBtn addTarget:self action:@selector(onEQResetFlatTapped:) forControlEvents:UIControlEventTouchUpInside];
+
+    UIView *preampSpacer = [[UIView alloc] init];
+    [preampSpacer setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+
+    UIStackView *preampHdrRow = [[UIStackView alloc] initWithArrangedSubviews:@[preampTitle, preampValLbl, preampSpacer, autoPreampBtn, flatBtn]];
+    preampHdrRow.axis = UILayoutConstraintAxisHorizontal;
+    preampHdrRow.alignment = UIStackViewAlignmentCenter;
+    preampHdrRow.spacing = 6.0;
+    [preampCardStack addArrangedSubview:preampHdrRow];
+
+    UISlider *preampSl = [[UISlider alloc] init];
+    preampSl.minimumValue = spatial::kEQMinGainDb;
+    preampSl.maximumValue = spatial::kEQMaxGainDb;
+    preampSl.continuous = YES;
+    [preampSl addTarget:self action:@selector(onEQPreampSliderChanged:) forControlEvents:UIControlEventValueChanged];
+    [preampCardStack addArrangedSubview:preampSl];
+    [eqStack addArrangedSubview:preampCard];
+
+    // 10-Band Vertical Sliders Card
+    UIStackView *bandsCardStack = nil;
+    UIView *bandsCard = [self makeSectionCardWithStack:&bandsCardStack spacing:6.0];
+
+    UILabel *bandsHint = [[UILabel alloc] init];
+    bandsHint.text = @"10-BAND GRAPHIC EQ  •  Double-tap slider to reset";
+    bandsHint.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightBold];
+    bandsHint.textColor = [UIColor secondaryLabelColor];
+    [bandsCardStack addArrangedSubview:bandsHint];
+
+    UIStackView *bandsRow = [[UIStackView alloc] init];
+    bandsRow.axis = UILayoutConstraintAxisHorizontal;
+    bandsRow.distribution = UIStackViewDistributionFillEqually;
+    bandsRow.alignment = UIStackViewAlignmentFill;
+    bandsRow.spacing = 1.0;
+
+    NSMutableArray<SpatialEQVerticalSlider *> *bandSliders = [NSMutableArray arrayWithCapacity:spatial::kEQBandCount];
+    NSMutableArray<UILabel *> *bandValLabels = [NSMutableArray arrayWithCapacity:spatial::kEQBandCount];
+
+    __weak SpatialOverlayController *weakSelf = self;
+    for (int i = 0; i < spatial::kEQBandCount; ++i) {
+        UILabel *vLbl = [[UILabel alloc] init];
+        vLbl.font = [UIFont monospacedDigitSystemFontOfSize:9.0 weight:UIFontWeightSemibold];
+        vLbl.textColor = [UIColor secondaryLabelColor];
+        vLbl.textAlignment = NSTextAlignmentCenter;
+        vLbl.adjustsFontSizeToFitWidth = YES;
+        vLbl.minimumScaleFactor = 0.7;
+        vLbl.text = @"0";
+
+        SpatialEQVerticalSlider *sl = [[SpatialEQVerticalSlider alloc] init];
+        sl.translatesAutoresizingMaskIntoConstraints = NO;
+        [sl.heightAnchor constraintEqualToConstant:154.0].active = YES;
+        int bandIdx = i;
+        sl.onValueChanged = ^(float gainDb) {
+            spatial::EQSettingsStore::SetBandGainDb(bandIdx, gainDb);
+            SpatialOverlayController *strongSelf = weakSelf;
+            if (strongSelf) {
+                [strongSelf refreshEQControlsOnly];
+            }
+        };
+
+        UILabel *fLbl = [[UILabel alloc] init];
+        fLbl.font = [UIFont systemFontOfSize:9.5 weight:UIFontWeightMedium];
+        fLbl.textColor = [UIColor secondaryLabelColor];
+        fLbl.textAlignment = NSTextAlignmentCenter;
+        fLbl.text = [NSString stringWithUTF8String:spatial::kEQBandLabels[i]];
+
+        UIStackView *col = [[UIStackView alloc] initWithArrangedSubviews:@[vLbl, sl, fLbl]];
+        col.axis = UILayoutConstraintAxisVertical;
+        col.spacing = 3.0;
+        [bandsRow addArrangedSubview:col];
+
+        [bandSliders addObject:sl];
+        [bandValLabels addObject:vLbl];
+    }
+
+    [bandsCardStack addArrangedSubview:bandsRow];
+    [eqStack addArrangedSubview:bandsCard];
+    [rootStack addArrangedSubview:eqStack];
+
+    // 7. Footer: Hide/Show floating button & tip
     UIButton *hideBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     hideBtn.backgroundColor = [UIColor tertiarySystemFillColor];
     hideBtn.layer.cornerRadius = 10.0;
     hideBtn.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     [hideBtn setTitle:@"Hide Floating Button" forState:UIControlStateNormal];
     [hideBtn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-    [hideBtn addTarget:self action:@selector(onHideButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [hideBtn addTarget:self action:@selector(onToggleFloatingButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
     [hideBtn.heightAnchor constraintEqualToConstant:36.0].active = YES;
     [rootStack addArrangedSubview:hideBtn];
 
     UILabel *tipLabel = [[UILabel alloc] init];
-    tipLabel.text = @"3-finger tap anywhere to show/hide button • Long-press button to toggle";
+    tipLabel.text = @"3-finger tap anywhere to open/close panel • Long-press button to toggle Spatial";
     tipLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
     tipLabel.textColor = [UIColor tertiaryLabelColor];
     tipLabel.textAlignment = NSTextAlignmentCenter;
@@ -625,7 +981,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
     // Layout constraints for panel card inside safe area
     UILayoutGuide *safe = backdrop.safeAreaLayoutGuide;
-    NSLayoutConstraint *cardWidth = [shadowContainer.widthAnchor constraintEqualToConstant:344.0];
+    NSLayoutConstraint *cardWidth = [shadowContainer.widthAnchor constraintEqualToConstant:368.0];
     cardWidth.priority = UILayoutPriorityDefaultHigh;
 
     NSLayoutConstraint *cardHeightMatch = [shadowContainer.heightAnchor constraintEqualToAnchor:rootStack.heightAnchor constant:32.0];
@@ -635,7 +991,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         [shadowContainer.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
         [shadowContainer.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
         cardWidth,
-        [shadowContainer.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-24.0],
+        [shadowContainer.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-20.0],
         [shadowContainer.heightAnchor constraintLessThanOrEqualToAnchor:safe.heightAnchor constant:-24.0],
         cardHeightMatch,
 
@@ -664,7 +1020,20 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     self.backdropDelegate = delegate;
     self.headerBadgeContainer = badgeWrap;
     self.headerBadgeLabel = badgeLabel;
+    self.panelTabControl = tabCtrl;
+    self.spatialTabStack = spatialStack;
+    self.eqTabStack = eqStack;
     self.enableSwitch = enableSw;
+    self.eqEnableSwitch = eqSw;
+
+    self.eqPresetButtons = [presetBtns copy];
+    self.eqCustomPresetButton = customPresetBtn;
+    self.eqPreampSlider = preampSl;
+    self.eqPreampValueLabel = preampValLbl;
+    self.eqAutoPreampButton = autoPreampBtn;
+    self.eqBandSliders = [bandSliders copy];
+    self.eqBandValueLabels = [bandValLabels copy];
+    self.floatingVisibilityButton = hideBtn;
 
     self.hrirSegmentedControl = hrirSeg;
     self.customWavLabel = wavLbl;
@@ -955,22 +1324,86 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     self.widthValueLabel.text = [NSString stringWithFormat:@"%ld%%", std::lround(width * 100.0f)];
 }
 
+- (void)refreshEQControlsOnly {
+    const bool eqEnabled = spatial::EQSettingsStore::IsEQEnabled();
+    if (self.eqEnableSwitch.isOn != (eqEnabled ? YES : NO)) {
+        [self.eqEnableSwitch setOn:(eqEnabled ? YES : NO) animated:self.panelVisible];
+    }
+
+    const bool autoPreamp = spatial::EQSettingsStore::IsAutoPreampEnabled();
+    const float effPreamp = spatial::EQSettingsStore::EffectivePreampDb();
+    if (effPreamp > 0.05f) {
+        self.eqPreampValueLabel.text = [NSString stringWithFormat:@"+%.1f dB", effPreamp];
+    } else if (std::fabs(effPreamp) <= 0.05f) {
+        self.eqPreampValueLabel.text = @"0.0 dB";
+    } else {
+        self.eqPreampValueLabel.text = [NSString stringWithFormat:@"%.1f dB", effPreamp];
+    }
+
+    self.eqAutoPreampButton.backgroundColor = autoPreamp ? [UIColor systemGreenColor] : [UIColor tertiarySystemFillColor];
+    [self.eqAutoPreampButton setTitleColor:(autoPreamp ? [UIColor whiteColor] : [UIColor labelColor])
+                                  forState:UIControlStateNormal];
+
+    if (!self.eqPreampSlider.isTracking && std::fabs(self.eqPreampSlider.value - effPreamp) > 1e-2f) {
+        self.eqPreampSlider.value = effPreamp;
+    }
+    self.eqPreampSlider.alpha = autoPreamp ? 0.55 : 1.0;
+
+    const int currentPreset = spatial::EQSettingsStore::CurrentPresetIndex();
+    for (UIButton *btn in self.eqPresetButtons) {
+        BOOL selected = (static_cast<int>(btn.tag) == currentPreset);
+        btn.backgroundColor = selected ? [UIColor systemBlueColor] : [UIColor tertiarySystemFillColor];
+        [btn setTitleColor:(selected ? [UIColor whiteColor] : [UIColor labelColor])
+                  forState:UIControlStateNormal];
+    }
+    BOOL isCustom = (currentPreset < 0);
+    self.eqCustomPresetButton.backgroundColor = isCustom ? [UIColor systemBlueColor] : [UIColor tertiarySystemFillColor];
+    [self.eqCustomPresetButton setTitleColor:(isCustom ? [UIColor whiteColor] : [UIColor secondaryLabelColor])
+                                    forState:UIControlStateNormal];
+
+    for (int i = 0; i < spatial::kEQBandCount && i < static_cast<int>(self.eqBandSliders.count); ++i) {
+        const float gain = spatial::EQSettingsStore::BandGainDb(i);
+        SpatialEQVerticalSlider *sl = self.eqBandSliders[static_cast<NSUInteger>(i)];
+        if (!sl.isTracking) {
+            [sl setValue:gain];
+        }
+        UILabel *lbl = self.eqBandValueLabels[static_cast<NSUInteger>(i)];
+        if (std::fabs(gain) < 0.05f) {
+            lbl.text = @"0";
+            lbl.textColor = [UIColor secondaryLabelColor];
+        } else if (gain > 0.0f) {
+            lbl.text = [NSString stringWithFormat:@"+%.1f", gain];
+            lbl.textColor = [UIColor systemGreenColor];
+        } else {
+            lbl.text = [NSString stringWithFormat:@"%.1f", gain];
+            lbl.textColor = [UIColor systemBlueColor];
+        }
+    }
+}
+
 - (void)refreshAllState {
     const bool enabled = spatial::SpatialConfig::IsEnabled();
+    const bool eqEnabled = spatial::EQSettingsStore::IsEQEnabled();
+    const bool anyDspEnabled = enabled || eqEnabled;
     const spatial::SpatialMode mode = spatial::SpatialConfig::CurrentMode();
     const spatial::HrirSource hrirSrc = spatial::SpatialConfig::ActiveHrirSource();
     const spatial::HookSelectionMode hookMode = spatial::SpatialConfig::HookMode();
     const spatial::RouteSnapshot snap = spatial::RouteMonitor::GetSnapshot();
-    const bool active = enabled && snap.routeEligible;
+    const bool active = anyDspEnabled && snap.routeEligible;
 
     // 1. Floating button dot color
-    if (!enabled) {
+    if (!anyDspEnabled) {
         self.statusDotView.backgroundColor = [UIColor systemGrayColor];
     } else if (active) {
         self.statusDotView.backgroundColor = [UIColor systemGreenColor];
     } else {
         self.statusDotView.backgroundColor = [UIColor systemOrangeColor];
     }
+
+    // 1b. Floating button hide/show footer button label
+    BOOL btnVisible = spatial::SpatialConfig::IsFloatingButtonVisible() ? YES : NO;
+    [self.floatingVisibilityButton setTitle:(btnVisible ? @"Hide Floating Button" : @"Show Floating Button")
+                                   forState:UIControlStateNormal];
 
     // 2. Enable & HRIR profile / mode controls
     if (self.enableSwitch.isOn != (enabled ? YES : NO)) {
@@ -1038,7 +1471,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
 
     // 5. Header badge
-    if (!enabled) {
+    if (!anyDspEnabled) {
         self.headerBadgeLabel.text = @"OFF";
         self.headerBadgeLabel.textColor = [UIColor secondaryLabelColor];
         self.headerBadgeContainer.backgroundColor = [UIColor tertiarySystemFillColor];
@@ -1053,8 +1486,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
 
     // 6. Live status labels
-    self.stateValueLabel.text = [self formatBypassStateText:enabled snapshot:snap];
-    if (!enabled) {
+    self.stateValueLabel.text = [self formatBypassStateText:anyDspEnabled snapshot:snap];
+    if (!anyDspEnabled) {
         self.stateValueLabel.textColor = [UIColor secondaryLabelColor];
     } else if (active) {
         self.stateValueLabel.textColor = [UIColor systemGreenColor];
@@ -1072,6 +1505,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
     self.pipelineValueLabel.text = [self formatPipelineText];
     self.sampleRateValueLabel.text = [self formatSampleRateText:snap.sampleRate];
+
+    // 7. 10-Band EQ controls
+    [self refreshEQControlsOnly];
 }
 
 #pragma mark - Panel & Toast Presentation
@@ -1208,7 +1644,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
 
     std::string loadErr;
-    if (spatial::LoadCustomWavProfile([tmpPath UTF8String], loadErr)) {
+    if (spatial::LoadCustomWavProfile([tmpPath fileSystemRepresentation], loadErr)) {
         [fm removeItemAtPath:destPath error:nil];
         [fm moveItemAtPath:tmpPath toPath:destPath error:nil];
         spatial::SpatialConfig::SetCustomWavFileName(origName);
@@ -1358,7 +1794,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         } else {
             NSString *savedPath = spatial::SpatialConfig::CustomWavStoragePath();
             std::string err;
-            if (savedPath && spatial::LoadCustomWavProfile([savedPath UTF8String], err)) {
+            if (savedPath && spatial::LoadCustomWavProfile([savedPath fileSystemRepresentation], err)) {
                 spatial::SpatialConfig::SetActiveHrirSource(spatial::HrirSource::CustomWav);
             } else {
                 [self presentWavDocumentPicker];
@@ -1426,28 +1862,63 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     [self refreshAllState];
 }
 
-- (void)onHideButtonTapped:(UIButton *)sender {
+- (void)onPanelTabChanged:(UISegmentedControl *)sender {
+    BOOL showEQ = (sender.selectedSegmentIndex == 1);
+    self.spatialTabStack.hidden = showEQ;
+    self.eqTabStack.hidden = !showEQ;
+    if (showEQ) {
+        [self refreshEQControlsOnly];
+    }
+}
+
+- (void)onEQEnableSwitchChanged:(UISwitch *)sender {
+    spatial::EQSettingsStore::SetEQEnabled(sender.isOn);
+    [self refreshAllState];
+    [self wakeFloatingButton];
+}
+
+- (void)onEQPresetTapped:(UIButton *)sender {
+    spatial::EQSettingsStore::ApplyPreset(static_cast<int>(sender.tag));
+    [self refreshEQControlsOnly];
+}
+
+- (void)onEQAutoPreampTapped:(UIButton *)sender {
     (void)sender;
-    [self hidePanelAnimated:YES];
-    spatial::SpatialConfig::SetFloatingButtonVisible(false);
-    [self showToast:@"Button hidden • 3-finger tap anywhere to show"];
+    spatial::EQSettingsStore::SetAutoPreampEnabled(!spatial::EQSettingsStore::IsAutoPreampEnabled());
+    [self refreshEQControlsOnly];
+}
+
+- (void)onEQResetFlatTapped:(UIButton *)sender {
+    (void)sender;
+    spatial::EQSettingsStore::ResetFlat();
+    [self refreshEQControlsOnly];
+    [self showToast:@"EQ reset to Flat"];
+}
+
+- (void)onEQPreampSliderChanged:(UISlider *)sender {
+    float snapped = std::roundf(sender.value * 2.0f) * 0.5f;
+    spatial::EQSettingsStore::SetPreampDb(snapped);
+    [self refreshEQControlsOnly];
+}
+
+- (void)onToggleFloatingButtonTapped:(UIButton *)sender {
+    (void)sender;
+    const bool nowVisible = !spatial::SpatialConfig::IsFloatingButtonVisible();
+    spatial::SpatialConfig::SetFloatingButtonVisible(nowVisible);
+    [self refreshAllState];
+    if (!nowVisible) {
+        [self hidePanelAnimated:YES];
+        [self showToast:@"Button hidden • 3-finger tap anywhere to open panel"];
+    } else {
+        [self showToast:@"Floating button shown"];
+    }
 }
 
 - (void)handleThreeFingerTap {
-    if (self.panelVisible) {
-        [self hidePanelAnimated:YES];
-    }
-    spatial::SpatialConfig::ToggleFloatingButtonVisible();
-
     UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [haptic prepare];
     [haptic impactOccurred];
-
-    if (spatial::SpatialConfig::IsFloatingButtonVisible()) {
-        [self showToast:@"Spatial Audio button shown"];
-    } else {
-        [self showToast:@"Button hidden • 3-finger tap anywhere to show"];
-    }
+    [self togglePanel];
 }
 
 @end

@@ -415,9 +415,9 @@ private:
             return nullptr;
         }
 
-        const bool wantSpatial = RouteMonitor::ShouldProcessAudio() &&
-                                 SpatialConfig::IsPipelineAllowed(static_cast<int>(AudioPipelineKind::SampleBufferRenderer));
-        if (!useBridge && (!dsp_ || !dsp_->NeedsProcessing(wantSpatial))) {
+        const bool allowProcess = RouteMonitor::IsRouteEligible() &&
+                                  SpatialConfig::IsPipelineAllowed(static_cast<int>(AudioPipelineKind::SampleBufferRenderer));
+        if (!useBridge && (!dsp_ || !dsp_->NeedsProcessing(allowProcess))) {
             return nullptr;
         }
 
@@ -540,7 +540,7 @@ private:
         dsp_->ProcessAudioBufferList(reinterpret_cast<AudioBufferList *>(&dstAbl),
                                      static_cast<uint32_t>(numSamples),
                                      asbd,
-                                     wantSpatial,
+                                     allowProcess,
                                      CurrentDspParamsFromConfig());
         CMPropagateAttachments(sb, outSb);
         return outSb;
@@ -703,15 +703,15 @@ private:
             return nullptr;
         }
 
-        const bool wantSpatial = RouteMonitor::ShouldProcessAudio() && pipeAllowed;
-        if (dsp_ && dsp_->NeedsProcessing(wantSpatial)) {
+        const bool allowProcess = RouteMonitor::IsRouteEligible() && pipeAllowed;
+        if (dsp_ && dsp_->NeedsProcessing(allowProcess)) {
             ScopedDspGuard guard;
             if (guard.entered && PipelineCoordinator::TryAcquire(AudioPipelineKind::SampleBufferRenderer)) {
                 dsp_->ProcessNonInterleavedFloat32(reinterpret_cast<float *>(dstPtr),
                                                    reinterpret_cast<float *>(dstPtr + chanBytes),
                                                    static_cast<uint32_t>(pcmL_.size()),
                                                    converterOutAsbd_.mSampleRate,
-                                                   wantSpatial,
+                                                   allowProcess,
                                                    CurrentDspParamsFromConfig());
             }
         }

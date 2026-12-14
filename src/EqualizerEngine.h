@@ -29,9 +29,6 @@ class EQSettingsStore {
 public:
     static void Initialize();
 
-    static bool IsSpatialEnabled();
-    static void SetSpatialEnabled(bool enabled);
-
     static bool IsEQEnabled();
     static void SetEQEnabled(bool enabled);
 
@@ -48,12 +45,6 @@ public:
     static int CurrentPresetIndex(); // -1 for Custom, >= 0 for built-in preset
     static void ApplyPreset(int presetIndex);
     static void ResetFlat();
-
-    static bool IsFloatingButtonHidden();
-    static void SetFloatingButtonHidden(bool hidden);
-
-    static void GetFloatingButtonPosition(float &x, float &y, bool &hasSaved);
-    static void SetFloatingButtonPosition(float x, float y);
 
     // Non-blocking lock-free snapshot for real-time audio threads.
     // Returns true if a consistent snapshot was read; outRevision identifies changes.

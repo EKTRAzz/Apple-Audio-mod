@@ -1,12 +1,18 @@
 #include "RouteMonitor.h"
 #include "AudioDiagnostics.h"
-#include <mutex>
+#include "EqualizerEngine.h"
+#include "SpatialConfig.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <Foundation/Foundation.h>
 #include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
 
 namespace spatial {
+
+NSString * const kRouteMonitorDidUpdateNotification = @"SpatialAudioMultiHookRouteDidUpdate";
 
 void RefreshAudioUnitFormats();
 void RefreshAudioQueueFormats();
@@ -15,20 +21,56 @@ namespace {
 std::atomic<uint64_t> gProcessingGeneration{0};
 std::atomic<double> gSessionSampleRate{0.0};
 std::atomic<const char *> gRouteLabel{"Unknown"};
+std::mutex gSnapshotMutex;
+RouteSnapshot gSnapshot{};
 id gRouteObserver = nil;
 id gInterruptionObserver = nil;
 id gMediaResetObserver = nil;
 std::atomic<uint64_t> gPendingRefreshSeq{0};
 
+void CopyStr(char *dst, size_t dstSize, const char *src) {
+    if (!dst || dstSize == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    std::snprintf(dst, dstSize, "%s", src);
+}
+
+void StoreSnapshot(bool eligible, BypassReason reason, const char *label, NSString *portName, double sr) {
+    gRouteLabel.store(label ? label : "Unknown", std::memory_order_relaxed);
+    RouteSnapshot snap{};
+    snap.routeEligible = eligible;
+    snap.bypassReason = reason;
+    snap.sampleRate = sr;
+    CopyStr(snap.routeLabel, sizeof(snap.routeLabel), label ? label : "Unknown");
+    const char *portUtf8 = (portName && portName.length > 0) ? [portName UTF8String] : "";
+    CopyStr(snap.portName, sizeof(snap.portName), portUtf8);
+
+    std::lock_guard<std::mutex> lock(gSnapshotMutex);
+    gSnapshot = snap;
+}
+
+void PostRouteUpdatedOnMain() {
+    auto post = ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:kRouteMonitorDidUpdateNotification object:nil];
+    };
+    if ([NSThread isMainThread]) {
+        post();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), post);
+    }
+}
+
 bool EvaluateCurrentRoute() {
     @autoreleasepool {
         AVAudioSession *session = [AVAudioSession sharedInstance];
         if (!session) {
-            gRouteLabel.store("No Session", std::memory_order_relaxed);
+            StoreSnapshot(false, BypassReason::NoOutputRoute, "No Session", nil, 0.0);
             return false;
         }
 
-        double sr = session.sampleRate;
+        const double sr = session.sampleRate;
         gSessionSampleRate.store(sr, std::memory_order_relaxed);
 
         // Bypass during voice/video calls to avoid distorting voice communication.
@@ -36,44 +78,46 @@ bool EvaluateCurrentRoute() {
         if ([mode isEqualToString:AVAudioSessionModeVoiceChat] ||
             [mode isEqualToString:AVAudioSessionModeVideoChat] ||
             [mode isEqualToString:AVAudioSessionModeVoicePrompt]) {
-            gRouteLabel.store("Call Mode (Bypassed)", std::memory_order_relaxed);
+            StoreSnapshot(false, BypassReason::VoiceOrVideoCall, "Call Mode (Bypassed)", nil, sr);
             return false;
         }
 
         AVAudioSessionRouteDescription *route = session.currentRoute;
         if (!route || route.outputs.count == 0) {
-            gRouteLabel.store("No Output", std::memory_order_relaxed);
+            StoreSnapshot(false, BypassReason::NoOutputRoute, "No Output", nil, sr);
             return false;
         }
 
         bool hasHeadphoneOutput = false;
         const char *matchedLabel = "Unsupported Output";
+        NSString *matchedPortName = route.outputs.firstObject.portName;
+
         for (AVAudioSessionPortDescription *port in route.outputs) {
             AVAudioSessionPort type = port.portType;
 
             // Explicitly bypass speakers, receiver, CarPlay, AirPlay, HDMI, and HFP voice hands-free.
             if ([type isEqualToString:AVAudioSessionPortBuiltInSpeaker]) {
-                gRouteLabel.store("Speaker (Bypassed)", std::memory_order_relaxed);
+                StoreSnapshot(false, BypassReason::BuiltInSpeaker, "Speaker (Bypassed)", port.portName, sr);
                 return false;
             }
             if ([type isEqualToString:AVAudioSessionPortBuiltInReceiver]) {
-                gRouteLabel.store("Receiver (Bypassed)", std::memory_order_relaxed);
+                StoreSnapshot(false, BypassReason::BuiltInReceiver, "Receiver (Bypassed)", port.portName, sr);
                 return false;
             }
             if ([type isEqualToString:AVAudioSessionPortCarAudio]) {
-                gRouteLabel.store("CarPlay (Bypassed)", std::memory_order_relaxed);
+                StoreSnapshot(false, BypassReason::CarPlay, "CarPlay (Bypassed)", port.portName, sr);
                 return false;
             }
             if ([type isEqualToString:AVAudioSessionPortAirPlay]) {
-                gRouteLabel.store("AirPlay (Bypassed)", std::memory_order_relaxed);
+                StoreSnapshot(false, BypassReason::AirPlay, "AirPlay (Bypassed)", port.portName, sr);
                 return false;
             }
             if ([type isEqualToString:AVAudioSessionPortHDMI]) {
-                gRouteLabel.store("HDMI (Bypassed)", std::memory_order_relaxed);
+                StoreSnapshot(false, BypassReason::HDMI, "HDMI (Bypassed)", port.portName, sr);
                 return false;
             }
             if ([type isEqualToString:AVAudioSessionPortBluetoothHFP]) {
-                gRouteLabel.store("BT Hands-Free (Bypassed)", std::memory_order_relaxed);
+                StoreSnapshot(false, BypassReason::BluetoothHFP, "BT Hands-Free (Bypassed)", port.portName, sr);
                 return false;
             }
 
@@ -81,20 +125,29 @@ bool EvaluateCurrentRoute() {
             if ([type isEqualToString:AVAudioSessionPortHeadphones]) {
                 hasHeadphoneOutput = true;
                 matchedLabel = "Wired Headphones";
+                matchedPortName = port.portName;
             } else if ([type isEqualToString:AVAudioSessionPortBluetoothA2DP]) {
                 hasHeadphoneOutput = true;
                 matchedLabel = "Bluetooth A2DP";
+                matchedPortName = port.portName;
             } else if ([type isEqualToString:AVAudioSessionPortUSBAudio]) {
                 hasHeadphoneOutput = true;
                 matchedLabel = "USB Audio";
+                matchedPortName = port.portName;
             } else if (@available(iOS 16.0, *)) {
                 if ([type isEqualToString:AVAudioSessionPortBluetoothLE]) {
                     hasHeadphoneOutput = true;
                     matchedLabel = "Bluetooth LE";
+                    matchedPortName = port.portName;
                 }
             }
         }
-        gRouteLabel.store(matchedLabel, std::memory_order_relaxed);
+
+        StoreSnapshot(hasHeadphoneOutput,
+                      hasHeadphoneOutput ? BypassReason::None : BypassReason::UnsupportedOutput,
+                      matchedLabel,
+                      matchedPortName,
+                      sr);
         return hasHeadphoneOutput;
     }
 }
@@ -155,10 +208,15 @@ void RouteMonitor::RefreshNow() {
     ++generation;
     gProcessingGeneration.store(enabled ? generation : 0, std::memory_order_release);
     Trace(AudioEvent::RouteRefresh);
+    PostRouteUpdatedOnMain();
+}
+
+bool RouteMonitor::IsRouteEligible() {
+    return ProcessingGeneration() != 0;
 }
 
 bool RouteMonitor::ShouldProcessAudio() {
-    return ProcessingGeneration() != 0;
+    return IsRouteEligible() && (SpatialConfig::IsEnabled() || EQSettingsStore::IsEQEnabled());
 }
 
 uint64_t RouteMonitor::ProcessingGeneration() {
@@ -171,6 +229,11 @@ double RouteMonitor::CurrentSampleRate() {
 
 const char *RouteMonitor::CurrentRouteLabel() {
     return gRouteLabel.load(std::memory_order_relaxed);
+}
+
+RouteSnapshot RouteMonitor::GetSnapshot() {
+    std::lock_guard<std::mutex> lock(gSnapshotMutex);
+    return gSnapshot;
 }
 
 } // namespace spatial

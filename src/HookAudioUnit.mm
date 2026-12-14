@@ -49,6 +49,19 @@ struct Registry {
 };
 Registry &Units() { static Registry r; return r; }
 
+// Lock-free tracking of AudioUnitBridge's internal RemoteIO instance(s) so HookAudioUnit never double-hooks them.
+constexpr size_t kMaxBridgeUnits = 4;
+std::mutex gBridgeUnitMutex;
+std::atomic<AudioUnit> gBridgeUnits[kMaxBridgeUnits] = { {nullptr}, {nullptr}, {nullptr}, {nullptr} };
+
+bool IsBridgeAudioUnit(AudioUnit unit) {
+    if (!unit) return false;
+    for (size_t i = 0; i < kMaxBridgeUnits; ++i) {
+        if (gBridgeUnits[i].load(std::memory_order_acquire) == unit) return true;
+    }
+    return false;
+}
+
 // The high bit closes admission while a control thread edits the map. Render
 // readers never wait or take ownership of a Unit. Only control threads destroy it.
 constexpr unsigned editing = 1u << 31;
@@ -87,7 +100,8 @@ std::shared_ptr<Unit> FindUnit(AudioUnit key) {
     return it == r.units.end() ? nullptr : it->second;
 }
 bool Terminal(AudioUnit unit) {
-    auto comp = unit ? AudioComponentInstanceGetComponent(unit) : nullptr;
+    if (!unit || IsBridgeAudioUnit(unit)) return false;
+    auto comp = AudioComponentInstanceGetComponent(unit);
     AudioComponentDescription d{};
     return comp && AudioComponentGetDescription(comp, &d) == noErr && d.componentType == kAudioUnitType_Output &&
            (d.componentSubType == kAudioUnitSubType_RemoteIO || d.componentSubType == kAudioUnitSubType_VoiceProcessingIO);
@@ -303,7 +317,7 @@ OSStatus OnRender(AudioUnit unit, AudioUnitRenderActionFlags *flags, const Audio
     const auto route = RouteMonitor::ProcessingGeneration();
     RenderFormat outBefore{}, inBefore{};
     uint64_t serial = 0;
-    if (route && bus == 0) {
+    if (route && bus == 0 && !IsBridgeAudioUnit(unit)) {
         const bool known = VisitRenderUnit(unit, [&](Unit &ctx) {
             serial = ctx.serial;
             outBefore = ctx.formats.Read(false, route);
@@ -374,6 +388,54 @@ OSStatus OnDispose(AudioComponentInstance instance) {
     return st;
 }
 } // namespace
+
+void RegisterBridgeAudioUnit(AudioUnit unit) {
+    if (!unit) return;
+    {
+        std::lock_guard<std::mutex> lock(gBridgeUnitMutex);
+        for (size_t i = 0; i < kMaxBridgeUnits; ++i) {
+            if (gBridgeUnits[i].load(std::memory_order_relaxed) == unit) {
+                break;
+            }
+            if (gBridgeUnits[i].load(std::memory_order_relaxed) == nullptr) {
+                gBridgeUnits[i].store(unit, std::memory_order_release);
+                break;
+            }
+        }
+    }
+    // If OnNew already tracked this unit before RegisterBridgeAudioUnit was called, untrack it cleanly.
+    std::shared_ptr<Unit> ctx;
+    {
+        auto &r = Units();
+        std::lock_guard<std::mutex> lock(r.mutex);
+        auto it = r.units.find(unit);
+        if (it != r.units.end()) {
+            ctx = it->second;
+            RegistryEdit edit;
+            r.units.erase(it);
+        }
+    }
+    if (ctx) {
+        {
+            std::lock_guard<std::mutex> lock(ctx->formatMutex);
+            ctx->live.store(false);
+        }
+        AudioUnitRemovePropertyListenerWithUserData(unit, kAudioUnitProperty_StreamFormat, FormatChanged, nullptr);
+        if (ctx->notify.exchange(false)) AudioUnitRemoveRenderNotify(unit, Post, ctx.get());
+        if (ctx->refreshSource) dispatch_source_cancel(ctx->refreshSource);
+        PipelineCoordinator::UnregisterStream(AudioPipelineKind::AudioUnit);
+    }
+}
+
+void UnregisterBridgeAudioUnit(AudioUnit unit) {
+    if (!unit) return;
+    std::lock_guard<std::mutex> lock(gBridgeUnitMutex);
+    for (size_t i = 0; i < kMaxBridgeUnits; ++i) {
+        if (gBridgeUnits[i].load(std::memory_order_relaxed) == unit) {
+            gBridgeUnits[i].store(nullptr, std::memory_order_release);
+        }
+    }
+}
 
 void RefreshAudioUnitFormats() {
     std::vector<std::shared_ptr<Unit>> snapshot;
