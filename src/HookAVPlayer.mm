@@ -8,6 +8,7 @@
 #import <MediaToolbox/MediaToolbox.h>
 #import <objc/runtime.h>
 #include <atomic>
+#include <dlfcn.h>
 #include <limits>
 
 namespace spatial {
@@ -218,7 +219,12 @@ constexpr FourCharCode FourCC(const char (&s)[5]) {
 }
 
 bool TrackIsClear(AVAssetTrack *track) {
-    if ([track hasMediaCharacteristic:AVMediaCharacteristicContainsProtectedContent] || !track.decodable) {
+    static NSString * const kProtectedCharacteristic = []() -> NSString * {
+        auto *sym = static_cast<NSString * const *>(
+            dlsym(RTLD_DEFAULT, "AVMediaCharacteristicContainsProtectedContent"));
+        return (sym && *sym) ? *sym : @"public.protected-content";
+    }();
+    if ([track hasMediaCharacteristic:kProtectedCharacteristic] || !track.decodable) {
         Trace(AudioEvent::ProtectedItem);
         Trace(AudioEvent::DRMDetected);
         return false;

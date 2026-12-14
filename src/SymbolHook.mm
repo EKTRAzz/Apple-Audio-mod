@@ -24,13 +24,13 @@ std::mutex &ProtectMutex() {
 }
 
 void *AudioLookup(void *handle, const char *name) {
-    // These pseudo-handles use the caller's return address, and null names must
-    // pass straight through to dlsym without calling std::strcmp.
+    // Null symbol names cannot resolve to anything and crash dyld on macOS 26 if forwarded.
+    // Pseudo-handles RTLD_NEXT/RTLD_SELF use the caller's return address via musttail.
+    if (!name) {
+        return nullptr;
+    }
     if (handle == RTLD_NEXT || handle == RTLD_SELF) {
         [[clang::musttail]] return dlsym(handle, name);
-    }
-    if (!name) {
-        return dlsym(handle, name);
     }
     for (size_t i = 0; i < importCount; ++i) {
         const auto &entry = imports[i];

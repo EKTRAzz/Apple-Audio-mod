@@ -71,7 +71,7 @@ OSStatus BridgeRenderCallback(void *inRefCon,
                               const AudioTimeStamp *inTimeStamp,
                               UInt32 inBusNumber,
                               UInt32 inNumberFrames,
-                              AudioBufferList *ioData) CA_REALTIME_API {
+                              AudioBufferList *ioData) noexcept CA_REALTIME_API {
     (void)inRefCon;
     (void)inTimeStamp;
     (void)inBusNumber;

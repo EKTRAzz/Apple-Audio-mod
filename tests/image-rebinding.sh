@@ -15,8 +15,11 @@ $cc -O2 -Wall -Wextra -Werror tests/image-main.cpp -framework AudioToolbox "$roo
     -Wl,-rpath,@executable_path -o "$root/image-test"
 (
     cd "$root"
-    if ! ./image-test; then
-        rc=$?
+    set +e
+    ./image-test
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ]; then
         echo "=== image-test failed with exit $rc ===" >&2
         sleep 2
         python3 - <<'PY' >&2 || true

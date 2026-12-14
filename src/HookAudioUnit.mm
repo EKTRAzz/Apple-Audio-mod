@@ -177,7 +177,7 @@ const RenderFormat &SelectFormat(const RenderFormat &primary, const RenderFormat
 }
 
 OSStatus Wrapped(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *time,
-                 UInt32 bus, UInt32 frames, AudioBufferList *data) CA_REALTIME_API {
+                 UInt32 bus, UInt32 frames, AudioBufferList *data) noexcept CA_REALTIME_API {
     Trace(AudioEvent::RenderCallback);
     auto &cb = *static_cast<Callback *>(ref);
     const auto before = cb.owner->formats.Read(true, RouteMonitor::ProcessingGeneration());
@@ -186,7 +186,7 @@ OSStatus Wrapped(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeSt
     return status;
 }
 OSStatus Post(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *,
-              UInt32 bus, UInt32 frames, AudioBufferList *data) CA_REALTIME_API {
+              UInt32 bus, UInt32 frames, AudioBufferList *data) noexcept CA_REALTIME_API {
     if (bus != 0 || !flags) return noErr;
     auto &ctx = *static_cast<Unit *>(ref);
     struct Pending { Unit *owner{}; RenderFormat output{}; RenderFormat input{}; UInt32 frames{}; };
@@ -312,7 +312,7 @@ OSStatus OnReset(AudioUnit unit, AudioUnitScope scope, AudioUnitElement bus) {
     return st;
 }
 OSStatus OnRender(AudioUnit unit, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *time,
-                  UInt32 bus, UInt32 frames, AudioBufferList *data) CA_REALTIME_API {
+                  UInt32 bus, UInt32 frames, AudioBufferList *data) noexcept CA_REALTIME_API {
     Trace(AudioEvent::AudioUnitRender);
     const auto route = RouteMonitor::ProcessingGeneration();
     RenderFormat outBefore{}, inBefore{};
