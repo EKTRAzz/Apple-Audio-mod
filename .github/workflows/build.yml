@@ -1,0 +1,38 @@
+name: Build iOS Spatial Audio dylib
+
+on:
+  push:
+    branches: [ '2', main, master ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      headroom_db:
+        description: 'Default Spatial Output Gain / Headroom in dB (e.g. -2.5f)'
+        required: false
+        default: '-2.5f'
+      diagnostics:
+        description: 'Log audio API counters'
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test DSP, PCM transitions, pipeline coordinator, and framework loading
+        run: make test test-images
+      - name: Build and sign unified iOS library
+        env:
+          HEADROOM_DB: ${{ github.event.inputs.headroom_db || '-2.5f' }}
+          ENABLE_AUDIO_DIAGNOSTICS: ${{ github.event.inputs.diagnostics == 'true' && '1' || '0' }}
+        run: |
+          [[ "$HEADROOM_DB" =~ ^[-+]?[0-9]+([.][0-9]+)?f?$ ]] || exit 2
+          make all
+          file build/SpatialDSP_ApplePro2.dylib
+          otool -L build/SpatialDSP_ApplePro2.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpatialDSP-ApplePro2-iOS-arm64
+          path: build/SpatialDSP_ApplePro2.dylib
+          if-no-files-found: error
