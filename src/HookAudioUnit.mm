@@ -549,7 +549,7 @@ void HookedEngineReset(id self, SEL _cmd) {
 void InstallAVAudioEngineHook() {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        Class engineCls = objc_getClass("AVAudioEngine");
+        Class engineCls = NSClassFromString(@"AVAudioEngine");
         if (!engineCls) return;
 
         if (Method m = class_getInstanceMethod(engineCls, sel_registerName("prepare"))) {
