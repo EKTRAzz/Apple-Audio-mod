@@ -25,6 +25,10 @@ public:
     // Returns true ONLY if this pipeline is allowed, owns the exclusive lock, and is not re-entering.
     static bool TryAcquire(AudioPipelineKind kind);
 
+    // Extend active pipeline streaming lease for burst-queued pipelines (clamped 1.5s..12.0s).
+    static void ExtendLease(AudioPipelineKind kind, uint64_t leaseDurationNs);
+    static void ClearLease(AudioPipelineKind kind);
+
     // Track live stream instances per pipeline for instant handoff on dispose.
     static void RegisterStream(AudioPipelineKind kind);
     static void UnregisterStream(AudioPipelineKind kind);

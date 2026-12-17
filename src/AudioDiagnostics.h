@@ -18,6 +18,8 @@ namespace spatial {
     X(AudioQueueReset) X(AudioQueueStop) X(AudioQueueBufferOversized) \
     X(TapAttached) X(TapPrepared) X(TapProcess) X(TapSourceError) X(TapFallbackCleared) \
     X(ProtectedItem) X(DRMDetected) X(UnknownProtection) X(UnsupportedItem) X(HLSAssetSeen) \
+    X(SampleBufferEnqueue) X(SampleBufferProcessed) X(SampleBufferBridgePush) \
+    X(SampleBufferConverterFail) X(AudioEngineAttached) \
     X(RouteRefresh) X(FormatReadFailed) X(ImageVisited) X(ImportRebound) X(ImportReadOnly) \
     X(ImportTableFull)
 #define SPATIAL_EVENT_ENUM(name) name,
