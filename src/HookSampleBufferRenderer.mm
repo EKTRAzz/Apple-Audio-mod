@@ -74,8 +74,11 @@ void PropagateAudioAttachments(CMSampleBufferRef src, CMSampleBufferRef dst) {
     CMPropagateAttachments(src, dst);
     // Preserve trim durations (even if ShouldNotPropagate) so AVSampleBufferAudioRenderer
     // applies native sample-accurate trimming and PTS alignment on the replacement PCM buffer.
-    for (CFStringRef key : {kCMSampleBufferAttachmentKey_TrimDurationAtStart,
-                            kCMSampleBufferAttachmentKey_TrimDurationAtEnd}) {
+    const CFStringRef trimKeys[2] = {
+        kCMSampleBufferAttachmentKey_TrimDurationAtStart,
+        kCMSampleBufferAttachmentKey_TrimDurationAtEnd
+    };
+    for (CFStringRef key : trimKeys) {
         CMAttachmentMode mode = kCMAttachmentMode_ShouldNotPropagate;
         CFTypeRef val = CMGetAttachment(src, key, &mode);
         if (val) {
@@ -847,13 +850,13 @@ private:
                 d.mDataByteSize = static_cast<UInt32>(totalLen);
                 packetDescs_.push_back(d);
             } else {
-                size_t sizeCount = 0;
+                CMItemCount sizeCount = 0;
                 if (CMSampleBufferGetSampleSizeArray(sb, 0, nullptr, &sizeCount) == noErr && sizeCount > 0) {
-                    std::vector<size_t> sampleSizes(sizeCount);
+                    std::vector<size_t> sampleSizes(static_cast<size_t>(sizeCount));
                     if (CMSampleBufferGetSampleSizeArray(sb, sizeCount, sampleSizes.data(), nullptr) == noErr) {
                         SInt64 offset = 0;
-                        packetDescs_.reserve(sizeCount);
-                        for (size_t i = 0; i < sizeCount; ++i) {
+                        packetDescs_.reserve(sampleSizes.size());
+                        for (size_t i = 0; i < sampleSizes.size(); ++i) {
                             if (sampleSizes[i] == 0 || static_cast<size_t>(offset) + sampleSizes[i] > totalLen) {
                                 packetDescs_.clear();
                                 break;
