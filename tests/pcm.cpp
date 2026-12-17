@@ -538,6 +538,42 @@ void PipelineCoordinatorTests() {
     PipelineCoordinator::UnregisterStream(AudioPipelineKind::AVPlayer);
     PipelineCoordinator::UnregisterStream(AudioPipelineKind::AudioQueue);
     Check(PipelineCoordinator::ActivePipeline() == AudioPipelineKind::None, "cleanup resets ActivePipeline to None");
+
+    // Burst-queued SampleBufferRenderer lease holds streaming status & lock across >1.5s burst gaps,
+    // and ClearLease releases the extended lease so idle/takeover resumes cleanly.
+    PipelineCoordinator::RegisterStream(AudioPipelineKind::SampleBufferRenderer);
+    PipelineCoordinator::RegisterStream(AudioPipelineKind::AudioQueue);
+    Check(PipelineCoordinator::TryAcquire(AudioPipelineKind::SampleBufferRenderer),
+          "SampleBufferRenderer acquires for lease test");
+    PipelineCoordinator::ExtendLease(AudioPipelineKind::SampleBufferRenderer, 3000000000ULL);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1650));
+    PipelineCoordinator::GetStatus(&kind, &streaming);
+    Check(kind == AudioPipelineKind::SampleBufferRenderer && streaming,
+          "ExtendLease keeps SampleBufferRenderer streaming past 1.5s");
+    Check(!PipelineCoordinator::TryAcquire(AudioPipelineKind::AudioQueue),
+          "AudioQueue blocked while SampleBufferRenderer lease active");
+
+    PipelineCoordinator::ClearLease(AudioPipelineKind::SampleBufferRenderer);
+    PipelineCoordinator::GetStatus(&kind, &streaming);
+    Check(kind == AudioPipelineKind::SampleBufferRenderer && !streaming,
+          "ClearLease expires burst lease immediately when >1.5s since last audio");
+    Check(PipelineCoordinator::TryAcquire(AudioPipelineKind::AudioQueue),
+          "AudioQueue takes over after ClearLease");
+    PipelineCoordinator::UnregisterStream(AudioPipelineKind::SampleBufferRenderer);
+    PipelineCoordinator::UnregisterStream(AudioPipelineKind::AudioQueue);
+    Check(PipelineCoordinator::ActivePipeline() == AudioPipelineKind::None, "lease test cleanup resets None");
+
+    // Switching Auto -> ForceBridge mid-song: ClearLease enables immediate 0ms handoff to AudioUnitBridge.
+    PipelineCoordinator::RegisterStream(AudioPipelineKind::SampleBufferRenderer);
+    PipelineCoordinator::RegisterStream(AudioPipelineKind::AudioUnitBridge);
+    Check(PipelineCoordinator::TryAcquire(AudioPipelineKind::SampleBufferRenderer), "SBR acquires before bridge switch");
+    PipelineCoordinator::ExtendLease(AudioPipelineKind::SampleBufferRenderer, 6000000000ULL);
+    PipelineCoordinator::ClearLease(AudioPipelineKind::SampleBufferRenderer);
+    Check(PipelineCoordinator::TryAcquire(AudioPipelineKind::AudioUnitBridge),
+          "AudioUnitBridge takes over immediately after ClearLease");
+    PipelineCoordinator::UnregisterStream(AudioPipelineKind::SampleBufferRenderer);
+    PipelineCoordinator::UnregisterStream(AudioPipelineKind::AudioUnitBridge);
+    Check(PipelineCoordinator::ActivePipeline() == AudioPipelineKind::None, "bridge handoff cleanup resets None");
 }
 
 void IntegerReference(SpatialMode mode) {

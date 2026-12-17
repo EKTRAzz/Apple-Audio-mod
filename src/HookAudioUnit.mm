@@ -5,7 +5,10 @@
 #include "SymbolHook.h"
 
 #import <AudioToolbox/AudioToolbox.h>
+#import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 
 #include <list>
 #include <memory>
@@ -219,7 +222,7 @@ OSStatus Post(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp
             }
         }
         if (matched && !ctx.wrapped.load()) {
-            const auto &chosen = SelectFormat(before.output, before.input, data, frames);
+            const auto &chosen = SelectFormat(before.input, before.output, data, frames);
             Process(ctx, chosen, flags, bus, frames, data);
         }
     }
@@ -336,7 +339,7 @@ OSStatus OnRender(AudioUnit unit, AudioUnitRenderActionFlags *flags, const Audio
     auto st = AudioUnitRender(unit, flags, time, bus, frames, data);
     if (st == noErr && serial) VisitRenderUnit(unit, [&](Unit &ctx) {
         if (ctx.serial == serial) {
-            const auto &chosen = SelectFormat(outBefore, inBefore, data, frames);
+            const auto &chosen = SelectFormat(inBefore, outBefore, data, frames);
             Process(ctx, chosen, flags, bus, frames, data);
             Trace(AudioEvent::AudioUnitFallbackRender);
         }
@@ -387,6 +390,191 @@ OSStatus OnDispose(AudioComponentInstance instance) {
     }
     return st;
 }
+void UntrackUnit(AudioUnit unit, uint64_t expectedSerial, bool detachCallbacks) {
+    if (!unit) return;
+    std::shared_ptr<Unit> ctx;
+    {
+        auto &r = Units();
+        std::lock_guard<std::mutex> lock(r.mutex);
+        auto it = r.units.find(unit);
+        if (it != r.units.end() && (expectedSerial == 0 || it->second->serial == expectedSerial)) {
+            ctx = it->second;
+            RegistryEdit edit;
+            r.units.erase(it);
+        }
+    }
+    if (ctx) {
+        {
+            std::lock_guard<std::mutex> lock(ctx->formatMutex);
+            ctx->live.store(false);
+        }
+        if (detachCallbacks) {
+            AudioUnitRemovePropertyListenerWithUserData(unit, kAudioUnitProperty_StreamFormat, FormatChanged, nullptr);
+            if (ctx->notify.exchange(false)) AudioUnitRemoveRenderNotify(unit, Post, ctx.get());
+        } else {
+            ctx->notify.store(false);
+        }
+        if (ctx->refreshSource) dispatch_source_cancel(ctx->refreshSource);
+        PipelineCoordinator::UnregisterStream(AudioPipelineKind::AudioUnit);
+    }
+}
+
+template<typename Ret, typename... Args>
+inline Ret MsgSend(id target, SEL sel, Args... args) {
+    const auto addr = reinterpret_cast<uintptr_t>(&objc_msgSend);
+    auto fn = reinterpret_cast<Ret (*)(id, SEL, Args...)>(addr);
+    return fn(target, sel, args...);
+}
+
+char kEngineTrackerKey;
+using FnEnginePrepare = void (*)(id, SEL);
+using FnEngineStart = BOOL (*)(id, SEL, NSError * __autoreleasing *);
+using FnEngineStop = void (*)(id, SEL);
+using FnEngineReset = void (*)(id, SEL);
+FnEnginePrepare gOrigEnginePrepare = nullptr;
+FnEngineStart   gOrigEngineStart   = nullptr;
+FnEngineStop    gOrigEngineStop    = nullptr;
+FnEngineReset   gOrigEngineReset   = nullptr;
+
+} // namespace
+} // namespace spatial
+
+@interface SpatialAVAudioEngineTracker : NSObject
+@property (nonatomic, assign) AudioUnit trackedUnit;
+@property (nonatomic, assign) uint64_t trackedSerial;
+@end
+
+@implementation SpatialAVAudioEngineTracker
+- (void)dealloc {
+    if (_trackedUnit) {
+        spatial::UntrackUnit(_trackedUnit, _trackedSerial, false);
+        _trackedUnit = nullptr;
+        _trackedSerial = 0;
+    }
+}
+@end
+
+namespace spatial {
+namespace {
+
+void AttachAudioEngineUnit(id engine) {
+    if (!engine) return;
+    @autoreleasepool {
+        id outputNode = MsgSend<id>(engine, sel_registerName("outputNode"));
+        if (!outputNode) return;
+        AudioUnit unit = MsgSend<AudioUnit>(outputNode, sel_registerName("audioUnit"));
+        if (!unit || IsBridgeAudioUnit(unit)) return;
+
+        auto ctx = Track(unit);
+        if (!ctx) return;
+        Refresh(*ctx);
+        EnsurePost(*ctx);
+
+        AudioUnit staleUnit = nullptr;
+        uint64_t staleSerial = 0;
+        bool attachedNew = false;
+        @synchronized(engine) {
+            SpatialAVAudioEngineTracker *tracker = objc_getAssociatedObject(engine, &kEngineTrackerKey);
+            if (!tracker) {
+                tracker = [[SpatialAVAudioEngineTracker alloc] init];
+                objc_setAssociatedObject(engine, &kEngineTrackerKey, tracker, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            if (tracker.trackedUnit && (tracker.trackedUnit != unit || tracker.trackedSerial != ctx->serial)) {
+                staleUnit = tracker.trackedUnit;
+                staleSerial = tracker.trackedSerial;
+            }
+            if (tracker.trackedUnit != unit || tracker.trackedSerial != ctx->serial) {
+                tracker.trackedUnit = unit;
+                tracker.trackedSerial = ctx->serial;
+                attachedNew = true;
+            }
+        }
+        if (staleUnit) {
+            UntrackUnit(staleUnit, staleSerial, false);
+        }
+        if (attachedNew) {
+            Trace(AudioEvent::AudioEngineAttached);
+        }
+    }
+}
+
+void DetachAudioEngineUnit(id engine, bool detachCallbacks) {
+    if (!engine) return;
+    AudioUnit unit = nullptr;
+    uint64_t serial = 0;
+    @synchronized(engine) {
+        SpatialAVAudioEngineTracker *tracker = objc_getAssociatedObject(engine, &kEngineTrackerKey);
+        if (tracker && tracker.trackedUnit) {
+            unit = tracker.trackedUnit;
+            serial = tracker.trackedSerial;
+            tracker.trackedUnit = nullptr;
+            tracker.trackedSerial = 0;
+        }
+    }
+    if (unit) {
+        UntrackUnit(unit, serial, detachCallbacks);
+    }
+}
+
+void HookedEnginePrepare(id self, SEL _cmd) {
+    if (gOrigEnginePrepare) gOrigEnginePrepare(self, _cmd);
+    AttachAudioEngineUnit(self);
+}
+
+BOOL HookedEngineStart(id self, SEL _cmd, NSError * __autoreleasing *outError) {
+    BOOL ok = gOrigEngineStart ? gOrigEngineStart(self, _cmd, outError) : NO;
+    if (ok) AttachAudioEngineUnit(self);
+    return ok;
+}
+
+void HookedEngineStop(id self, SEL _cmd) {
+    if (gOrigEngineStop) gOrigEngineStop(self, _cmd);
+    AudioUnit unit = nullptr;
+    @synchronized(self) {
+        SpatialAVAudioEngineTracker *tracker = objc_getAssociatedObject(self, &kEngineTrackerKey);
+        if (tracker) unit = tracker.trackedUnit;
+    }
+    if (unit) {
+        if (auto ctx = FindUnit(unit)) {
+            ctx->resetPending.store(true, std::memory_order_release);
+        }
+    }
+}
+
+void HookedEngineReset(id self, SEL _cmd) {
+    DetachAudioEngineUnit(self, true);
+    if (gOrigEngineReset) gOrigEngineReset(self, _cmd);
+}
+
+void InstallAVAudioEngineHook() {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class engineCls = NSClassFromString(@"AVAudioEngine");
+        if (!engineCls) return;
+
+        if (Method m = class_getInstanceMethod(engineCls, sel_registerName("prepare"))) {
+            gOrigEnginePrepare = reinterpret_cast<FnEnginePrepare>(
+                reinterpret_cast<uintptr_t>(method_getImplementation(m)));
+            method_setImplementation(m, reinterpret_cast<IMP>(reinterpret_cast<uintptr_t>(&HookedEnginePrepare)));
+        }
+        if (Method m = class_getInstanceMethod(engineCls, sel_registerName("startAndReturnError:"))) {
+            gOrigEngineStart = reinterpret_cast<FnEngineStart>(
+                reinterpret_cast<uintptr_t>(method_getImplementation(m)));
+            method_setImplementation(m, reinterpret_cast<IMP>(reinterpret_cast<uintptr_t>(&HookedEngineStart)));
+        }
+        if (Method m = class_getInstanceMethod(engineCls, sel_registerName("stop"))) {
+            gOrigEngineStop = reinterpret_cast<FnEngineStop>(
+                reinterpret_cast<uintptr_t>(method_getImplementation(m)));
+            method_setImplementation(m, reinterpret_cast<IMP>(reinterpret_cast<uintptr_t>(&HookedEngineStop)));
+        }
+        if (Method m = class_getInstanceMethod(engineCls, sel_registerName("reset"))) {
+            gOrigEngineReset = reinterpret_cast<FnEngineReset>(
+                reinterpret_cast<uintptr_t>(method_getImplementation(m)));
+            method_setImplementation(m, reinterpret_cast<IMP>(reinterpret_cast<uintptr_t>(&HookedEngineReset)));
+        }
+    });
+}
+
 } // namespace
 
 void RegisterBridgeAudioUnit(AudioUnit unit) {
@@ -404,27 +592,7 @@ void RegisterBridgeAudioUnit(AudioUnit unit) {
         }
     }
     // If OnNew already tracked this unit before RegisterBridgeAudioUnit was called, untrack it cleanly.
-    std::shared_ptr<Unit> ctx;
-    {
-        auto &r = Units();
-        std::lock_guard<std::mutex> lock(r.mutex);
-        auto it = r.units.find(unit);
-        if (it != r.units.end()) {
-            ctx = it->second;
-            RegistryEdit edit;
-            r.units.erase(it);
-        }
-    }
-    if (ctx) {
-        {
-            std::lock_guard<std::mutex> lock(ctx->formatMutex);
-            ctx->live.store(false);
-        }
-        AudioUnitRemovePropertyListenerWithUserData(unit, kAudioUnitProperty_StreamFormat, FormatChanged, nullptr);
-        if (ctx->notify.exchange(false)) AudioUnitRemoveRenderNotify(unit, Post, ctx.get());
-        if (ctx->refreshSource) dispatch_source_cancel(ctx->refreshSource);
-        PipelineCoordinator::UnregisterStream(AudioPipelineKind::AudioUnit);
-    }
+    UntrackUnit(unit, 0, true);
 }
 
 void UnregisterBridgeAudioUnit(AudioUnit unit) {
@@ -457,5 +625,6 @@ void InstallAudioUnitHook() {
         BindAudio("AudioComponentInstanceDispose", &AudioComponentInstanceDispose, &OnDispose)
     };
     SymbolHook::Register(list, sizeof(list) / sizeof(*list));
+    InstallAVAudioEngineHook();
 }
 } // namespace spatial
